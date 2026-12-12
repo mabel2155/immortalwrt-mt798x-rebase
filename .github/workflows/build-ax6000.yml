@@ -247,63 +247,60 @@ jobs:
           make download -j1 V=s 2>&1 | tail -15
           echo "下载结束 $(date -u '+%F %T UTC')"
 
-      - name: '[9.5] 编内核 + 修源码 + 单包验证 mt_wifi'
+      - name: '[10] 全量编译（-k 允许失败继续，编完能编的所有包）'
+        run: |
+          set -o pipefail
+          echo "编译开始 $(date -u '+%F %T UTC')"
+          # -k = keep going：某个包失败不中止，继续编其余。
+          # 这样即便 mt_wifi 挂了，内核和其它 400 个包都会编好，
+          # 之后单独修 mt_wifi 重编即可，不用从头再来。
+          make -k -j$(nproc) > /tmp/build.log 2>&1 || true
+          echo "编译结束 $(date -u '+%F %T UTC')"
+          echo "===== 失败包清单 ====="
+          grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | sort -u || echo "(无失败包)"
+          echo "===== 日志尾部 ====="
+          tail -20 /tmp/build.log
+
+      - name: '[10.5] 修 mt_wifi 源码并单独重编（此时依赖已全齐）'
         run: |
           set -e
           set -o pipefail
-          echo "===== 1/3 先编内核（kmod 必须依赖它，第 6 轮就是跳过这步才失败）====="
-          make -j$(nproc) target/compile 2>&1 | tail -20
-          echo "内核完成 $(date -u '+%F %T UTC')"
-
-          echo "===== 2/3 prepare mt_wifi 并修 netif_rx_ni ====="
-          make package/mtk/drivers/mt_wifi/prepare V=s 2>&1 | tail -8
           SRC=$(ls -d build_dir/target-*/linux-mediatek_filogic/mt_wifi 2>/dev/null | head -1)
+          if [ -z "$SRC" ]; then
+            echo "::error::找不到 mt_wifi 源码目录"
+            exit 1
+          fi
           echo "源码目录: [$SRC]"
-          [ -n "$SRC" ] || { echo "::error::找不到源码目录"; exit 1; }
-          echo "--- 修改前 ---"
-          grep -rln "netif_rx_ni" "$SRC" || echo "(无)"
+
+          echo "===== 修 netif_rx_ni（Linux 6.1 已移除，并入 netif_rx）====="
+          grep -rln "netif_rx_ni" "$SRC" || echo "(无需修改)"
           for f in $(grep -rl "netif_rx_ni" "$SRC"); do
             echo "修补 $f"
             sed -i 's/netif_rx_ni(/netif_rx(/g' "$f"
           done
-          echo "--- 修改后应为空 ---"
           if grep -rn "netif_rx_ni" "$SRC"; then
             echo "::error::仍有残留"; exit 1
           fi
+          echo "OK  源码已修"
 
-          echo "===== 3/3 单包编译 mt_wifi（这一步成功，全量就会跳过它）====="
+          echo "===== 单独重编 mt_wifi（V=s，错误会直接打出来）====="
+          # 此时内核与其它包都已编好，kmod 依赖齐全，不会再撞第 6 轮那个坑
           if ! make -j$(nproc) package/mtk/drivers/mt_wifi/compile V=s > /tmp/mtwifi.log 2>&1; then
-            echo "::error::mt_wifi 单包编译失败"
-            grep -nE "error:|Error [0-9]" /tmp/mtwifi.log | head -20
-            tail -60 /tmp/mtwifi.log
+            echo "::error::mt_wifi 重编仍失败"
+            grep -nE "error:|Error [0-9]" /tmp/mtwifi.log | head -25
+            tail -80 /tmp/mtwifi.log
             exit 1
           fi
-          echo "OK  mt_wifi 编译通过 $(date -u '+%F %T UTC')"
+          echo "mt_wifi 编译通过 $(date -u '+%F %T UTC')"
 
-      - name: '[10] 编译'
-        run: |
-          set -e
-          set -o pipefail
-          echo "编译开始 $(date -u '+%F %T UTC')"
-          # 关键：完整日志落盘，失败时直接暴露真实错误。
-          # 上一版用 make | tail 把 make 的退出码吞掉了，导致编译失败却继续往下走。
-          if ! make -j$(nproc) > /tmp/build.log 2>&1; then
-            echo "::error::编译失败"
-            echo "===== 失败包 ====="
-            grep -nE "ERROR: |failed to build" /tmp/build.log | tail -10 || true
-            PKG=$(grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | head -1 \
-                  | sed 's/^ERROR: //; s/ failed to build$//')
-            echo "解析出的失败包: [$PKG]"
-            if [ -n "$PKG" ]; then
-              echo "===== 单独重编该包，拿真实报错（V=s）====="
-              make -j1 V=s "$PKG/compile" 2>&1 | tail -150 || true
-            fi
-            echo "===== 全量日志最后 80 行 ====="
-            tail -80 /tmp/build.log
+          echo "===== 补编剩余包并生成镜像 ====="
+          if ! make -j$(nproc) > /tmp/build2.log 2>&1; then
+            echo "::error::最终编译失败"
+            grep -nE "ERROR: |error:" /tmp/build2.log | tail -20
+            tail -60 /tmp/build2.log
             exit 1
           fi
-          echo "编译结束 $(date -u '+%F %T UTC')"
-          tail -30 /tmp/build.log
+          echo "全部完成 $(date -u '+%F %T UTC')"
 
       - name: '[11] 收集产物'
         run: |
