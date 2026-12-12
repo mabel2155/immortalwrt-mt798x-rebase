@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+//
+// Redmi Router AX6000 - Aurora stock layout
+//
+// 本 DTS 严格对齐实机分区表（2026-12-12 从 /proc/mtd 与
+// /proc/device-tree 逐字节实读，非推演）：
+//   mtd0 BL2        0x00000000 0x00100000  (dtsi)
+//   mtd1 Nvram      0x00100000 0x00040000  (dtsi)
+//   mtd2 Bdata      0x00140000 0x00040000  (dtsi)
+//   mtd3 Factory    0x00180000 0x00200000  (dtsi)
+//   mtd4 FIP        0x00380000 0x00200000  (dtsi)
+//   mtd5 crash      0x00580000 0x00040000  (本文件)
+//   mtd6 crash_log  0x005c0000 0x00040000  (本文件)
+//   mtd7 ubi        0x00600000 0x06e00000  (本文件, 110MiB)
+//
+// 与上游 -stock 的差异（上游是 ubi_kernel 30M + ubi 80M 双分区）：
+//   实机为单一 ubi 110M，内核以 FIT 形式存放在 ubi 的 kernel 卷内，
+//   由原厂 U-Boot 通过 bootm 引导（FIT configurations/config-1）。
+//   实测依据：/dev/ubi0_0 头部 magic = d0 0d fe ed（FDT/FIT）；
+//            chosen 节点含 u-boot,bootconf = "config-1"；
+//            /proc/mtd 无 ubi_kernel 分区。
+//
+// 刻意不启用 mediatek,nmbm：实机 mtd erasesize = 131072 (128K)、
+// dmesg 中 nmbm 出现 0 次，说明当前固件未使用 NMBM。启用会改变
+// 擦除块大小导致 UBI 无法挂载。
+
+/dts-v1/;
+#include "mt7986a-xiaomi-redmi-router-ax6000.dtsi"
+
+/ {
+	model = "Xiaomi Redmi Router AX6000 (Aurora stock layout)";
+	compatible = "xiaomi,redmi-router-ax6000", "mediatek,mt7986a";
+};
+
+&partitions {
+	partition@580000 {
+		label = "crash";
+		reg = <0x580000 0x40000>;
+		read-only;
+	};
+
+	partition@5c0000 {
+		label = "crash_log";
+		reg = <0x5c0000 0x40000>;
+		read-only;
+	};
+
+	partition@600000 {
+		label = "ubi";
+		reg = <0x600000 0x6e00000>;
+	};
+};
