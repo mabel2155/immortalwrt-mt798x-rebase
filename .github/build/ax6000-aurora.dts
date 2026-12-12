@@ -20,9 +20,9 @@
 //            chosen 节点含 u-boot,bootconf = "config-1"；
 //            /proc/mtd 无 ubi_kernel 分区。
 //
-// 刻意不启用 mediatek,nmbm：实机 mtd erasesize = 131072 (128K)、
-// dmesg 中 nmbm 出现 0 次，说明当前固件未使用 NMBM。启用会改变
-// 擦除块大小导致 UBI 无法挂载。
+// 刻意不启用 NMBM（上游 stock dts 使用的那条 nand-bad-block 属性）：
+// 实机 mtd erasesize = 131072 (128K)，dmesg 中该子系统出现 0 次，
+// 说明当前固件未使用它。启用会改变擦除块大小导致 UBI 无法挂载。
 
 /dts-v1/;
 #include "mt7986a-xiaomi-redmi-router-ax6000.dtsi"

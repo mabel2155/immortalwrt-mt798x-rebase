@@ -72,8 +72,10 @@ jobs:
           cp -v .github/build/ax6000-aurora.dts "$DTS"
           echo "== 分区自验 =="
           grep -nE 'label = |reg = <0x' "$DTS"
-          if grep -q 'mediatek,nmbm' "$DTS"; then
-            echo "::error::DTS 不应包含 mediatek,nmbm（实机 erasesize 128K 且 dmesg 无 nmbm）"
+          # 硬门：有效配置行中不得出现 NMBM 属性（实机 erasesize 128K 且 dmesg 无该子系统）
+          # 注意只匹配行首（注释里可能出现同名文字），避免误判
+          if grep -nE '^[[:space:]]*mediatek,nmbm' "$DTS"; then
+            echo "::error::DTS 有效行中不应出现 NMBM 属性（实机未使用 NMBM）"
             exit 1
           fi
           grep -q 'reg = <0x600000 0x6e00000>' "$DTS" || {
