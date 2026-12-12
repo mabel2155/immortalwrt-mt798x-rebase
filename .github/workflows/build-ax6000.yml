@@ -103,6 +103,40 @@ jobs:
           echo "== 注入结果 =="
           sed -n '/AX6000-AURORA-BEGIN/,/AX6000-AURORA-END/p' target/linux/mediatek/image/filogic.mk
 
+      - name: '[5.6] 生成 netif_rx_ni 兼容补丁，放进 patches 目录'
+        run: |
+          set -e
+          cd /tmp
+          echo "===== 下载闭源驱动源码包（Actions 内网速快，约 18MB）====="
+          curl -sSL -o mt.tar.xz "https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/openwrt-21.02/dl/mt79xx_20250408-705eb4.tar.xz"
+          ls -l mt.tar.xz
+
+          rm -rf o w && mkdir -p o w
+          tar -xf mt.tar.xz -C o
+          cp -a o/. w/
+
+          echo "===== 修改前：出现 netif_rx_ni 的文件 ====="
+          grep -rln "netif_rx_ni" w || echo "(无)"
+
+          for f in $(grep -rl "netif_rx_ni" w); do
+            sed -i 's/netif_rx_ni(/netif_rx(/g' "$f"
+          done
+
+          echo "===== 修改后应为空 ====="
+          if grep -rn "netif_rx_ni" w; then echo "::error::仍有残留"; exit 1; fi
+
+          echo "===== 生成 unified diff ====="
+          diff -ruN o w > fix.patch || true
+          sed -i 's|^--- o/|--- a/|; s|^+++ w/|+++ b/|' fix.patch
+          echo "补丁大小: $(wc -l < fix.patch) 行"
+          head -30 fix.patch
+
+          PD="$GITHUB_WORKSPACE/package/mtk/drivers/mt_wifi/patches-7673"
+          ls -d "$PD" || { echo "::error::找不到 patches-7673 目录"; exit 1; }
+          cp fix.patch "$PD/042-fix-netif-rx-ni-for-6.1.patch"
+          echo "===== 已放入 ====="
+          ls -l "$PD" | tail -3
+
       - name: '[6] feeds update/install'
         run: |
           set -e
@@ -247,60 +281,24 @@ jobs:
           make download -j1 V=s 2>&1 | tail -15
           echo "下载结束 $(date -u '+%F %T UTC')"
 
-      - name: '[10] 全量编译（-k 允许失败继续，编完能编的所有包）'
+      - name: '[10] 编译'
         run: |
           set -o pipefail
           echo "编译开始 $(date -u '+%F %T UTC')"
-          # -k = keep going：某个包失败不中止，继续编其余。
-          # 这样即便 mt_wifi 挂了，内核和其它 400 个包都会编好，
-          # 之后单独修 mt_wifi 重编即可，不用从头再来。
-          make -k -j$(nproc) > /tmp/build.log 2>&1 || true
-          echo "编译结束 $(date -u '+%F %T UTC')"
-          echo "===== 失败包清单 ====="
-          grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | sort -u || echo "(无失败包)"
-          echo "===== 日志尾部 ====="
-          tail -20 /tmp/build.log
-
-      - name: '[10.5] 修 mt_wifi 源码并单独重编（此时依赖已全齐）'
-        run: |
-          set -e
-          set -o pipefail
-          SRC=$(ls -d build_dir/target-*/linux-mediatek_filogic/mt_wifi 2>/dev/null | head -1)
-          if [ -z "$SRC" ]; then
-            echo "::error::找不到 mt_wifi 源码目录"
+          if ! make -j$(nproc) > /tmp/build.log 2>&1; then
+            echo "::error::编译失败"
+            echo "===== 失败包 ====="
+            grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | sort -u || true
+            PKG=$(grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | head -1 | sed 's/^ERROR: //; s/ failed to build$//')
+            if [ -n "$PKG" ]; then
+              echo "===== V=s 重编 $PKG ====="
+              make -j1 V=s "$PKG/compile" 2>&1 | grep -E "error:|Error [0-9]|Applying patch|Reversed|fetch" | tail -30 || true
+            fi
+            tail -40 /tmp/build.log
             exit 1
           fi
-          echo "源码目录: [$SRC]"
-
-          echo "===== 修 netif_rx_ni（Linux 6.1 已移除，并入 netif_rx）====="
-          grep -rln "netif_rx_ni" "$SRC" || echo "(无需修改)"
-          for f in $(grep -rl "netif_rx_ni" "$SRC"); do
-            echo "修补 $f"
-            sed -i 's/netif_rx_ni(/netif_rx(/g' "$f"
-          done
-          if grep -rn "netif_rx_ni" "$SRC"; then
-            echo "::error::仍有残留"; exit 1
-          fi
-          echo "OK  源码已修"
-
-          echo "===== 单独重编 mt_wifi（V=s，错误会直接打出来）====="
-          # 此时内核与其它包都已编好，kmod 依赖齐全，不会再撞第 6 轮那个坑
-          if ! make -j$(nproc) package/mtk/drivers/mt_wifi/compile V=s > /tmp/mtwifi.log 2>&1; then
-            echo "::error::mt_wifi 重编仍失败"
-            grep -nE "error:|Error [0-9]" /tmp/mtwifi.log | head -25
-            tail -80 /tmp/mtwifi.log
-            exit 1
-          fi
-          echo "mt_wifi 编译通过 $(date -u '+%F %T UTC')"
-
-          echo "===== 补编剩余包并生成镜像 ====="
-          if ! make -j$(nproc) > /tmp/build2.log 2>&1; then
-            echo "::error::最终编译失败"
-            grep -nE "ERROR: |error:" /tmp/build2.log | tail -20
-            tail -60 /tmp/build2.log
-            exit 1
-          fi
-          echo "全部完成 $(date -u '+%F %T UTC')"
+          echo "编译完成 $(date -u '+%F %T UTC')"
+          tail -10 /tmp/build.log
 
       - name: '[11] 收集产物'
         run: |
