@@ -110,6 +110,13 @@ jobs:
             > .config
           make defconfig
 
+          # 闭源 WiFi 配置：config.in 里 "Choose First WiFi Interface" 是 choice 且无 default，
+          # 不显式指定会落到 FIRST_IF_NONE ⇒ 编出的 mt_wifi.ko 不含 MT7986 支持，WiFi 全废。
+          # 下列配置取自 hanwckf/immortalwrt-mt798x (openwrt-21.02) 的
+          # defconfig/mt7986-ax6000.config，为该项目官方验证过的 AX6000 闭源配置。
+          # 25.12 里不存在的选项会被 make defconfig 自动丢弃，无副作用。
+          cat .github/build/wifi-mt7986.config >> .config
+
           printf '%s\n' \
             'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
             'CONFIG_PACKAGE_kmod-mt_wifi=y' \
@@ -151,11 +158,28 @@ jobs:
             CONFIG_PACKAGE_luci-app-turboacc-mtk \
             CONFIG_PACKAGE_luci \
             CONFIG_PACKAGE_ppp-mod-pppoe \
+            CONFIG_MTK_WIFI_DRIVER \
+            CONFIG_MTK_FIRST_IF_MT7986 \
+            CONFIG_MTK_CHIP_MT7986 \
+            CONFIG_MTK_DBDC_MODE \
+            CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673 \
           ; do
             if grep -qE "^${k}=y" .config; then
               echo "OK   ${k}"
             else
               echo "::error::缺少 ${k}=y"
+              MISSING=$((MISSING+1))
+            fi
+          done
+          # 字符串型关键项（芯片型号与 SKU 必须精确匹配实机）
+          for kv in \
+            'CONFIG_MTK_WIFI_SKU_TYPE="AX6000"' \
+            'CONFIG_first_card_name="MT7986"' \
+          ; do
+            if grep -qF "$kv" .config; then
+              echo "OK   ${kv}"
+            else
+              echo "::error::缺少 ${kv}"
               MISSING=$((MISSING+1))
             fi
           done

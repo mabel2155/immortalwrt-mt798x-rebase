@@ -32,6 +32,7 @@ define Device/{DEV}
   DEVICE_DTS := mt7986a-xiaomi-redmi-router-ax6000-aurora
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := kmod-leds-ws2812b
+  SUPPORTED_DEVICES := xiaomi,redmi-router-ax6000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
   PAGESIZE := 2048
@@ -79,6 +80,7 @@ def main() -> int:
         f"TARGET_DEVICES += {DEV}",
         "KERNEL_IN_UBI := 1",
         "mt7986a-xiaomi-redmi-router-ax6000-aurora",
+        "SUPPORTED_DEVICES := xiaomi,redmi-router-ax6000",
     ):
         if must not in chk:
             print(f"[FAIL] 自验失败，缺少: {must}", file=sys.stderr)
