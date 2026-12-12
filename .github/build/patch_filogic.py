@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+向 target/linux/mediatek/image/filogic.mk 注入 Redmi AX6000 (Aurora stock layout) 设备定义。
+
+幂等：已存在则先删除旧块再追加，可重复执行。
+设计依据（全部为 2026-12-12 对实机的逐项实读，非推演）：
+  - 实机 /proc/mtd 无 ubi_kernel，只有单一 ubi 0x600000/0x6e00000  -> KERNEL_IN_UBI
+  - 实机 kernel 卷头部 magic = d00dfeed (FIT)                       -> 沿用 Device/Default 的 KERNEL
+  - 实机卷名为 kernel / rootfs / rootfs_data                        -> sysupgrade-tar 默认路径
+  - 实机 board_name = xiaomi,redmi-router-ax6000 (无后缀)            -> compatible 同名，免 -F 强刷
+  - 实机无 NMBM (erasesize 128K, dmesg 无 nmbm)                      -> DTS 不加 mediatek,nmbm
+"""
+import pathlib
+import re
+import sys
+
+TARGET = pathlib.Path("target/linux/mediatek/image/filogic.mk")
+DEV = "xiaomi_redmi-router-ax6000-aurora"
+MARK_BEGIN = "# >>> AX6000-AURORA-BEGIN"
+MARK_END = "# <<< AX6000-AURORA-END"
+
+BLOCK = f"""{MARK_BEGIN}
+# Redmi Router AX6000 - Aurora stock layout
+# 对齐实机：单一 ubi 110MiB，内核以 FIT 置于 ubi 的 kernel 卷，
+# 原厂 U-Boot 经 bootm + FIT configurations/config-1 引导。
+# 分区布局见 dts/mt7986a-xiaomi-redmi-router-ax6000-aurora.dts
+define Device/{DEV}
+  DEVICE_VENDOR := Xiaomi
+  DEVICE_MODEL := Redmi Router AX6000
+  DEVICE_VARIANT := (Aurora stock layout)
+  DEVICE_DTS := mt7986a-xiaomi-redmi-router-ax6000-aurora
+  DEVICE_DTS_DIR := ../dts
+  DEVICE_PACKAGES := kmod-leds-ws2812b
+  UBINIZE_OPTS := -E 5
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  KERNEL_IN_UBI := 1
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+TARGET_DEVICES += {DEV}
+{MARK_END}
+"""
+
+
+def main() -> int:
+    if not TARGET.is_file():
+        print(f"[FAIL] 找不到 {TARGET}", file=sys.stderr)
+        return 1
+
+    src = TARGET.read_text(encoding="utf-8", errors="surrogateescape")
+
+    # 幂等：移除既有块
+    if MARK_BEGIN in src:
+        src = re.sub(
+            re.escape(MARK_BEGIN) + r".*?" + re.escape(MARK_END) + r"\n?",
+            "",
+            src,
+            flags=re.S,
+        )
+        print("[INFO] 已移除旧的注入块")
+
+    # 冲突检查：设备名不得已存在
+    if f"define Device/{DEV}\n" in src:
+        print(f"[FAIL] 设备 {DEV} 已存在于 filogic.mk（非本脚本注入）", file=sys.stderr)
+        return 1
+
+    if not src.endswith("\n"):
+        src += "\n"
+    src += "\n" + BLOCK
+
+    TARGET.write_text(src, encoding="utf-8", errors="surrogateescape")
+
+    # 自验
+    chk = TARGET.read_text(encoding="utf-8", errors="surrogateescape")
+    for must in (
+        f"define Device/{DEV}",
+        f"TARGET_DEVICES += {DEV}",
+        "KERNEL_IN_UBI := 1",
+        "mt7986a-xiaomi-redmi-router-ax6000-aurora",
+    ):
+        if must not in chk:
+            print(f"[FAIL] 自验失败，缺少: {must}", file=sys.stderr)
+            return 1
+
+    print(f"[OK] 已注入设备定义 {DEV}")
+    print(f"[OK] filogic.mk 现有 TARGET_DEVICES 行数: {chk.count('TARGET_DEVICES +=')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
