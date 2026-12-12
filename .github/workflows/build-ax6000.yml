@@ -117,6 +117,20 @@ jobs:
           # 25.12 里不存在的选项会被 make defconfig 自动丢弃，无副作用。
           cat .github/build/wifi-mt7986.config >> .config
 
+          # warp 驱动配置：其 config.in 里 WARP_VERSION 的 default 条件是
+          # TARGET_mediatek_mt7986，而 25.12 的 subtarget 已改名 filogic，
+          # 该条件永不成立 => WARP_VERSION 落到最小值 1（MT7622 版本），
+          # 用 MT7622 代码编 MT7986 内核必然失败（实测 warp failed to build）。
+          # WARP_CHIPSET 默认还是 mt7988，装固件时会拷错芯片的 bin。
+          # 以下 5 项取自 hanwckf 官方 defconfig/mt7986-ax6000.config。
+          printf '%s\n' \
+            'CONFIG_WARP_VERSION=2' \
+            'CONFIG_WARP_DBG_SUPPORT=y' \
+            'CONFIG_WED_HW_RRO_SUPPORT=y' \
+            'CONFIG_WARP_MEMORY_LEAK_DBG=y' \
+            'CONFIG_WARP_CHIPSET="mt7986"' \
+            >> .config
+
           printf '%s\n' \
             'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
             'CONFIG_PACKAGE_kmod-mt_wifi=y' \
@@ -201,9 +215,20 @@ jobs:
       - name: '[10] 编译'
         run: |
           set -e
+          set -o pipefail
           echo "编译开始 $(date -u '+%F %T UTC')"
-          make -j$(nproc) 2>&1 | tail -300
+          # 关键：完整日志落盘，失败时直接暴露真实错误。
+          # 上一版用 make | tail 把 make 的退出码吞掉了，导致编译失败却继续往下走。
+          if ! make -j$(nproc) > /tmp/build.log 2>&1; then
+            echo "::error::编译失败，以下为真实报错"
+            echo "===== 失败包 ====="
+            grep -nE "ERROR: |failed to build|Error [0-9]+$" /tmp/build.log | tail -20 || true
+            echo "===== 日志最后 150 行 ====="
+            tail -150 /tmp/build.log
+            exit 1
+          fi
           echo "编译结束 $(date -u '+%F %T UTC')"
+          tail -30 /tmp/build.log
 
       - name: '[11] 收集产物'
         run: |
@@ -215,6 +240,13 @@ jobs:
             \( -name '*ax6000-aurora*' -o -name 'profiles.json' \) \
             -exec cp -v {} out/ \;
           ls -l out/
+          # 硬门：没产物就直接失败，且不要用 sha256sum * 把真错误掩盖成 glob 报错
+          if [ -z "$(ls -A out 2>/dev/null)" ]; then
+            echo "::error::没有生成任何固件产物（编译可能未走到镜像阶段）"
+            echo "== bin 目录实际内容 =="
+            ls -l bin/targets/mediatek/filogic/ || true
+            exit 1
+          fi
           ( cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt )
           printf 'source_commit=%s\nbuilt_at=%s\ndevice=xiaomi_redmi-router-ax6000-aurora\n' \
             "$(git rev-parse HEAD)" "$(date -u '+%F %T UTC')" > out/BUILD_INFO.txt
