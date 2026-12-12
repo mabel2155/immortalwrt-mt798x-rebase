@@ -103,23 +103,6 @@ jobs:
           echo "== 注入结果 =="
           sed -n '/AX6000-AURORA-BEGIN/,/AX6000-AURORA-END/p' target/linux/mediatek/image/filogic.mk
 
-      - name: '[5.5] 修补内核 API 差异（6.12 vs 闭源驱动）'
-        run: |
-          set -e
-          # Linux 6.1 起移除了 netif_rx_ni()（并入 netif_rx()，后者已可在任意上下文
-          # 调用），但 MTK 闭源驱动 rt_profile.c 仍在使用 ⇒ 编译报 implicit declaration。
-          # 不改源码，直接在 mt_wifi 的 Makefile 里加一个宏映射。
-          MF=package/mtk/drivers/mt_wifi/Makefile
-          if grep -q 'netif_rx_ni' "$MF"; then
-            echo "(已有映射，跳过)"
-          else
-            printf '\n# 6.12 内核兼容：netif_rx_ni 已被移除，映射到 netif_rx\nTARGET_CFLAGS += -Dnetif_rx_ni=netif_rx\n' >> "$MF"
-          fi
-          echo "== Makefile 尾部 =="
-          tail -4 "$MF"
-          echo "== 确认映射已写入 =="
-          grep -n 'netif_rx_ni' "$MF"
-
       - name: '[6] feeds update/install'
         run: |
           set -e
@@ -263,6 +246,34 @@ jobs:
           make download -j8 2>&1 | tail -30
           make download -j1 V=s 2>&1 | tail -15
           echo "下载结束 $(date -u '+%F %T UTC')"
+
+      - name: '[9.5] 直接改驱动源码修内核 API（kmod 不吃 TARGET_CFLAGS）'
+        run: |
+          set -e
+          # 关键教训：kmod 是 $(MAKE) -C $(LINUX_DIR) 编的，用的是内核自己的 CFLAGS，
+          # 往包 Makefile 加 TARGET_CFLAGS 对内核模块**无效**（第 5、7 轮都因此白跑）。
+          # 唯一可靠做法：先把源码 prepare 出来，再直接改源码文件。
+          echo "===== prepare 源码（不编译）====="
+          make package/mtk/drivers/mt_wifi/prepare V=s 2>&1 | tail -15
+          SRC=$(ls -d build_dir/target-*/linux-mediatek_filogic/mt_wifi 2>/dev/null | head -1)
+          echo "源码目录: [$SRC]"
+          [ -n "$SRC" ] || { echo "::error::找不到 mt_wifi 源码目录"; exit 1; }
+
+          echo "===== 修改前：出现 netif_rx_ni 的文件 ====="
+          grep -rln "netif_rx_ni" "$SRC" || echo "(无)"
+
+          # Linux 6.1 移除 netif_rx_ni()，并入 netif_rx()（后者已可在任意上下文调用）
+          for f in $(grep -rl "netif_rx_ni" "$SRC"); do
+            echo "修补 $f"
+            sed -i 's/\bnetif_rx_ni(/netif_rx(/g' "$f"
+          done
+
+          echo "===== 修改后：应为空 ====="
+          if grep -rn "netif_rx_ni" "$SRC"; then
+            echo "::error::仍有残留 netif_rx_ni"
+            exit 1
+          fi
+          echo "OK  源码已修补，netif_rx_ni 全部替换为 netif_rx"
 
       - name: '[10] 编译'
         run: |
