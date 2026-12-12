@@ -65,6 +65,16 @@ jobs:
           gcc --version | head -1
           python3 --version
 
+      - name: '[3.5] 缓存工具链（省 30~40 分钟）'
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            build_dir/host
+          key: owrt-toolchain-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            owrt-toolchain-${{ runner.os }}-
+
       - name: '[4] 写入实机对齐 DTS'
         run: |
           set -e
@@ -220,11 +230,18 @@ jobs:
           # 关键：完整日志落盘，失败时直接暴露真实错误。
           # 上一版用 make | tail 把 make 的退出码吞掉了，导致编译失败却继续往下走。
           if ! make -j$(nproc) > /tmp/build.log 2>&1; then
-            echo "::error::编译失败，以下为真实报错"
+            echo "::error::编译失败"
             echo "===== 失败包 ====="
-            grep -nE "ERROR: |failed to build|Error [0-9]+$" /tmp/build.log | tail -20 || true
-            echo "===== 日志最后 150 行 ====="
-            tail -150 /tmp/build.log
+            grep -nE "ERROR: |failed to build" /tmp/build.log | tail -10 || true
+            PKG=$(grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | head -1 \
+                  | sed 's/^ERROR: //; s/ failed to build$//')
+            echo "解析出的失败包: [$PKG]"
+            if [ -n "$PKG" ]; then
+              echo "===== 单独重编该包，拿真实报错（V=s）====="
+              make -j1 V=s "$PKG/compile" 2>&1 | tail -150 || true
+            fi
+            echo "===== 全量日志最后 80 行 ====="
+            tail -80 /tmp/build.log
             exit 1
           fi
           echo "编译结束 $(date -u '+%F %T UTC')"
