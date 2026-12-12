@@ -247,33 +247,38 @@ jobs:
           make download -j1 V=s 2>&1 | tail -15
           echo "下载结束 $(date -u '+%F %T UTC')"
 
-      - name: '[9.5] 直接改驱动源码修内核 API（kmod 不吃 TARGET_CFLAGS）'
+      - name: '[9.5] 编内核 + 修源码 + 单包验证 mt_wifi'
         run: |
           set -e
-          # 关键教训：kmod 是 $(MAKE) -C $(LINUX_DIR) 编的，用的是内核自己的 CFLAGS，
-          # 往包 Makefile 加 TARGET_CFLAGS 对内核模块**无效**（第 5、7 轮都因此白跑）。
-          # 唯一可靠做法：先把源码 prepare 出来，再直接改源码文件。
-          echo "===== prepare 源码（不编译）====="
-          make package/mtk/drivers/mt_wifi/prepare V=s 2>&1 | tail -15
+          set -o pipefail
+          echo "===== 1/3 先编内核（kmod 必须依赖它，第 6 轮就是跳过这步才失败）====="
+          make -j$(nproc) target/compile 2>&1 | tail -20
+          echo "内核完成 $(date -u '+%F %T UTC')"
+
+          echo "===== 2/3 prepare mt_wifi 并修 netif_rx_ni ====="
+          make package/mtk/drivers/mt_wifi/prepare V=s 2>&1 | tail -8
           SRC=$(ls -d build_dir/target-*/linux-mediatek_filogic/mt_wifi 2>/dev/null | head -1)
           echo "源码目录: [$SRC]"
-          [ -n "$SRC" ] || { echo "::error::找不到 mt_wifi 源码目录"; exit 1; }
-
-          echo "===== 修改前：出现 netif_rx_ni 的文件 ====="
+          [ -n "$SRC" ] || { echo "::error::找不到源码目录"; exit 1; }
+          echo "--- 修改前 ---"
           grep -rln "netif_rx_ni" "$SRC" || echo "(无)"
-
-          # Linux 6.1 移除 netif_rx_ni()，并入 netif_rx()（后者已可在任意上下文调用）
           for f in $(grep -rl "netif_rx_ni" "$SRC"); do
             echo "修补 $f"
-            sed -i 's/\bnetif_rx_ni(/netif_rx(/g' "$f"
+            sed -i 's/netif_rx_ni(/netif_rx(/g' "$f"
           done
-
-          echo "===== 修改后：应为空 ====="
+          echo "--- 修改后应为空 ---"
           if grep -rn "netif_rx_ni" "$SRC"; then
-            echo "::error::仍有残留 netif_rx_ni"
+            echo "::error::仍有残留"; exit 1
+          fi
+
+          echo "===== 3/3 单包编译 mt_wifi（这一步成功，全量就会跳过它）====="
+          if ! make -j$(nproc) package/mtk/drivers/mt_wifi/compile V=s > /tmp/mtwifi.log 2>&1; then
+            echo "::error::mt_wifi 单包编译失败"
+            grep -nE "error:|Error [0-9]" /tmp/mtwifi.log | head -20
+            tail -60 /tmp/mtwifi.log
             exit 1
           fi
-          echo "OK  源码已修补，netif_rx_ni 全部替换为 netif_rx"
+          echo "OK  mt_wifi 编译通过 $(date -u '+%F %T UTC')"
 
       - name: '[10] 编译'
         run: |
