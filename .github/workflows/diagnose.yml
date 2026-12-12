@@ -1,0 +1,61 @@
+name: Diagnose mt_wifi eeprom macros
+
+# 纯诊断：下载闭源 WiFi 源码包，定位 PRE_CAL_SIZE_ONE_CARD 等宏的定义位置与条件。
+# 不编译、不产出固件、不碰任何设备。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 25.12 ]
+    paths:
+      - '.github/workflows/diagnose.yml'
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 下载闭源 WiFi 源码包（7.6.7.3）
+        run: |
+          set -e
+          curl -sSL -o /tmp/mt79xx.tar.xz \
+            "https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/openwrt-21.02/dl/mt79xx_20250408-705eb4.tar.xz"
+          ls -l /tmp/mt79xx.tar.xz
+          mkdir -p /tmp/src
+          tar -xf /tmp/mt79xx.tar.xz -C /tmp/src
+          echo "=== 解压后顶层 ==="
+          ls /tmp/src
+
+      - name: 定位报错的宏定义在哪个头文件
+        run: |
+          for M in PRE_CAL_SIZE_ONE_CARD PRECALPART_OFFSET DCOC_IMAGE_SIZE TXDPD_IMAGE1_SIZE DPDPART1_OFFSET; do
+            echo "===== $M ====="
+            grep -rn "define $M" /tmp/src 2>/dev/null | head -4
+          done
+
+      - name: eeprom.c 的 include 链与条件编译
+        run: |
+          E=$(find /tmp/src -path '*embedded/common/eeprom.c' | head -1)
+          echo "eeprom.c 路径: $E"
+          echo "===== 前 45 行（include）====="
+          head -45 "$E"
+          echo "===== 这些宏在 eeprom.c 里的使用上下文 ====="
+          grep -n -B 6 "PRE_CAL_SIZE_ONE_CARD" "$E" | head -30
+
+      - name: mt7986 芯片头文件里有没有这些宏
+        run: |
+          echo "=== 芯片头文件清单 ==="
+          ls /tmp/src/mt_wifi/include/chip/ 2>/dev/null | head -20
+          echo "=== mt7986.h 里的 PRE_CAL / DCOC / DPDPART ==="
+          for F in /tmp/src/mt_wifi/include/chip/mt7986.h /tmp/src/mt_wifi/include/chip/mt7615.h; do
+            echo "--- $F ---"
+            [ -f "$F" ] && grep -nE "PRE_CAL_SIZE_ONE_CARD|PRECALPART_OFFSET|DCOC_IMAGE_SIZE|TXDPD_IMAGE|DPDPART" "$F" | head -10 || echo "(文件不存在)"
+          done
+
+      - name: 谁定义了芯片选择宏（MT7986）
+        run: |
+          echo "=== 定义 MT7986 的位置 ==="
+          grep -rn "define MT7986\|MT7986$\|-DMT7986" /tmp/src/mt_wifi/Makefile* /tmp/src/Makefile* 2>/dev/null | head -10
+          grep -rn "MT7986" /tmp/src/mt_wifi/embedded/include/rt_config.h 2>/dev/null | head -10
+          echo "=== rt_config.h 里 include 芯片头文件的条件 ==="
+          grep -n -A 4 -B 2 "chip/mt" /tmp/src/mt_wifi/embedded/include/rt_config.h 2>/dev/null | head -40
