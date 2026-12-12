@@ -1,0 +1,203 @@
+name: Build AX6000 Aurora Firmware
+
+# 目的：基于 chasey 源码（MTK HNAT 官方修复已合入）编译红米 AX6000 固件，
+#       分区布局严格对齐实机（单一 ubi 110MiB + 内核 FIT 置于 kernel 卷）。
+# 原则：只出包，绝不自动刷机。产物需人工审计后才决定是否刷入。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 25.12 ]
+    paths:
+      - '.github/workflows/build-ax6000.yml'
+
+concurrency:
+  group: build-ax6000
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build AX6000 firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          show-progress: false
+
+      - name: '[1] 源码身份'
+        run: |
+          set -e
+          echo "== commit =="
+          git rev-parse HEAD
+          git log -1 --format='%h %ad %s' --date=iso
+          echo "== 上游是否已有 ax6000 定义 =="
+          grep -n "xiaomi_redmi-router-ax6000" target/linux/mediatek/image/filogic.mk | head -20
+          echo "== 内核 =="
+          grep -n "KERNEL_PATCHVER" target/linux/mediatek/Makefile
+          echo "== 全局 KERNEL 定义（应为 fit）=="
+          sed -n '/define Device\/Default/,/^endef/p' target/linux/mediatek/image/Makefile
+
+      - name: '[2] 释放磁盘'
+        run: |
+          set -e
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/local/share/boost || true
+          sudo apt-get clean
+          echo "--- 扩容后 ---"
+          df -h / | tail -1
+
+      - name: '[3] 安装依赖'
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential ccache ecj fastjar file g++ gawk gettext git \
+            libelf-dev libncurses5-dev libncursesw5-dev libssl-dev python3 \
+            python3-setuptools rsync swig unzip zlib1g-dev zstd subversion \
+            device-tree-compiler bzip2 wget curl xz-utils cpio
+          gcc --version | head -1
+          python3 --version
+
+      - name: '[4] 写入实机对齐 DTS'
+        run: |
+          set -e
+          DTS=target/linux/mediatek/dts/mt7986a-xiaomi-redmi-router-ax6000-aurora.dts
+          cp -v .github/build/ax6000-aurora.dts "$DTS"
+          echo "== 分区自验 =="
+          grep -nE 'label = |reg = <0x' "$DTS"
+          if grep -q 'mediatek,nmbm' "$DTS"; then
+            echo "::error::DTS 不应包含 mediatek,nmbm（实机 erasesize 128K 且 dmesg 无 nmbm）"
+            exit 1
+          fi
+          grep -q 'reg = <0x600000 0x6e00000>' "$DTS" || {
+            echo "::error::ubi 分区必须为 0x600000 0x6e00000"; exit 1; }
+          grep -q 'compatible = "xiaomi,redmi-router-ax6000"' "$DTS" || {
+            echo "::error::compatible 必须匹配实机 board_name"; exit 1; }
+          echo "DTS 校验通过"
+
+      - name: '[5] 注入设备定义'
+        run: |
+          set -e
+          python3 .github/build/patch_filogic.py
+          echo "== 注入结果 =="
+          sed -n '/AX6000-AURORA-BEGIN/,/AX6000-AURORA-END/p' target/linux/mediatek/image/filogic.mk
+
+      - name: '[6] feeds update/install'
+        run: |
+          set -e
+          ./scripts/feeds update -a 2>&1 | tail -15
+          ./scripts/feeds install -a 2>&1 | tail -15
+          echo "feeds OK"
+
+      - name: '[7] 生成 .config'
+        run: |
+          set -e
+          rm -f .config
+          printf '%s\n' \
+            'CONFIG_TARGET_mediatek=y' \
+            'CONFIG_TARGET_mediatek_filogic=y' \
+            'CONFIG_TARGET_MULTI_PROFILE=n' \
+            'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_xiaomi_redmi-router-ax6000-aurora=y' \
+            > .config
+          make defconfig
+
+          printf '%s\n' \
+            'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
+            'CONFIG_PACKAGE_kmod-mt_wifi=y' \
+            'CONFIG_PACKAGE_kmod-warp=y' \
+            'CONFIG_PACKAGE_kmod-conninfra=y' \
+            'CONFIG_PACKAGE_kmod-mediatek_hnat=y' \
+            'CONFIG_PACKAGE_wifi-dats=y' \
+            'CONFIG_PACKAGE_wifi-profile=y' \
+            'CONFIG_PACKAGE_hnat-detect=y' \
+            'CONFIG_PACKAGE_libl1parser=y' \
+            'CONFIG_PACKAGE_ucode-mod-l1parser=y' \
+            'CONFIG_PACKAGE_mtwifi-cfg=y' \
+            'CONFIG_PACKAGE_mtwifi-cfg-ucode=y' \
+            'CONFIG_PACKAGE_luci-app-mtwifi-cfg=y' \
+            'CONFIG_PACKAGE_luci-app-turboacc-mtk=y' \
+            'CONFIG_PACKAGE_luci=y' \
+            'CONFIG_PACKAGE_ppp=y' \
+            'CONFIG_PACKAGE_ppp-mod-pppoe=y' \
+            'CONFIG_PACKAGE_kmod-pppoe=y' \
+            'CONFIG_PACKAGE_kmod-nft-offload=y' \
+            'CONFIG_PACKAGE_luci-i18n-base-zh-cn=y' \
+            'CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y' \
+            >> .config
+          make defconfig
+
+      - name: '[8] 校验关键配置'
+        run: |
+          set -e
+          MISSING=0
+          for k in \
+            CONFIG_PACKAGE_kmod-mt_wifi \
+            CONFIG_PACKAGE_kmod-warp \
+            CONFIG_PACKAGE_kmod-conninfra \
+            CONFIG_PACKAGE_kmod-mediatek_hnat \
+            CONFIG_PACKAGE_wifi-dats \
+            CONFIG_PACKAGE_hnat-detect \
+            CONFIG_PACKAGE_libl1parser \
+            CONFIG_PACKAGE_ucode-mod-l1parser \
+            CONFIG_PACKAGE_luci-app-turboacc-mtk \
+            CONFIG_PACKAGE_luci \
+            CONFIG_PACKAGE_ppp-mod-pppoe \
+          ; do
+            if grep -qE "^${k}=y" .config; then
+              echo "OK   ${k}"
+            else
+              echo "::error::缺少 ${k}=y"
+              MISSING=$((MISSING+1))
+            fi
+          done
+          echo "== 参考信息（不参与判定）=="
+          grep -E "DEVICE_xiaomi|MTK_WIFI_SKU_TYPE|first_card|MTK_CHIP_MT7986|MTK_DBDC|MTK_MT_WIFI_DRIVER" .config || echo "(无匹配项)"
+          if [ "$MISSING" -ne 0 ]; then
+            echo "::error::$MISSING 个关键包缺失，构建中止"
+            exit 1
+          fi
+
+      - name: '[9] 下载源码包'
+        run: |
+          set -e
+          echo "下载开始 $(date -u '+%F %T UTC')"
+          make download -j8 2>&1 | tail -30
+          make download -j1 V=s 2>&1 | tail -15
+          echo "下载结束 $(date -u '+%F %T UTC')"
+
+      - name: '[10] 编译'
+        run: |
+          set -e
+          echo "编译开始 $(date -u '+%F %T UTC')"
+          make -j$(nproc) 2>&1 | tail -300
+          echo "编译结束 $(date -u '+%F %T UTC')"
+
+      - name: '[11] 收集产物'
+        run: |
+          set -e
+          mkdir -p out
+          echo "== bin 目录 =="
+          ls -l bin/targets/mediatek/filogic/ || true
+          find bin/targets/mediatek/filogic -maxdepth 1 -type f \
+            \( -name '*ax6000-aurora*' -o -name 'profiles.json' \) \
+            -exec cp -v {} out/ \;
+          ls -l out/
+          ( cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt )
+          printf 'source_commit=%s\nbuilt_at=%s\ndevice=xiaomi_redmi-router-ax6000-aurora\n' \
+            "$(git rev-parse HEAD)" "$(date -u '+%F %T UTC')" > out/BUILD_INFO.txt
+          cat out/BUILD_INFO.txt
+
+      - name: '[12] 上传 artifact'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ax6000-aurora-firmware
+          path: out/
+          retention-days: 30
+          if-no-files-found: error
