@@ -166,6 +166,21 @@ jobs:
             >> .config
           make defconfig
 
+          # 关键：关闭 PRE_CAL_TRX_SET1/2（实测根因）
+          # 25.12 的 mt_wifi/config.in 里这两项 default y，一旦开启，eeprom.c 就会编到
+          #   #ifdef PRE_CAL_TRX_SET2_SUPPORT
+          #       PreCalSize = PRE_CAL_SIZE_ONE_CARD;   ← 该宏在 mt7986.h 里不存在
+          # 而它们定义的 PRE_CAL_SIZE_ONE_CARD / DCOC_IMAGE_SIZE / TXDPD_IMAGE1_SIZE /
+          # PRECALPART_OFFSET / DPDPART1_OFFSET 在 7.6.7.3 源码包里一个都没有（已实测
+          # 解包 grep 确认），因此必然编译失败。
+          # FmikGy 用 hanwckf 源码成功构建的官方 config 里，这两项都是 is not set。
+          echo "== 关闭 PRE_CAL_TRX_SET1/2 之前 =="
+          grep -E "PRE_CAL_TRX_SET" .config || echo "(未出现)"
+          sed -i -E 's/^CONFIG_MTK_PRE_CAL_TRX_SET1_SUPPORT=y/# CONFIG_MTK_PRE_CAL_TRX_SET1_SUPPORT is not set/' .config
+          sed -i -E 's/^CONFIG_MTK_PRE_CAL_TRX_SET2_SUPPORT=y/# CONFIG_MTK_PRE_CAL_TRX_SET2_SUPPORT is not set/' .config
+          echo "== 关闭之后 =="
+          grep -E "PRE_CAL_TRX_SET" .config || echo "(未出现，等价于关闭)"
+
       - name: '[8] 校验关键配置'
         run: |
           set -e
@@ -209,6 +224,14 @@ jobs:
           done
           echo "== 参考信息（不参与判定）=="
           grep -E "DEVICE_xiaomi|MTK_WIFI_SKU_TYPE|first_card|MTK_CHIP_MT7986|MTK_DBDC|MTK_MT_WIFI_DRIVER" .config || echo "(无匹配项)"
+          # 硬门：PRE_CAL_TRX_SET1/2 必须关闭，否则 mt_wifi 必定编译失败
+          if grep -qE "^CONFIG_MTK_PRE_CAL_TRX_SET[12]_SUPPORT=y" .config; then
+            echo "::error::PRE_CAL_TRX_SET1/2 仍为 y，mt_wifi 会因缺宏编译失败"
+            grep -E "PRE_CAL_TRX_SET" .config
+            exit 1
+          fi
+          echo "OK   PRE_CAL_TRX_SET1/2 已关闭（与官方成功构建配置一致）"
+
           if [ "$MISSING" -ne 0 ]; then
             echo "::error::$MISSING 个关键包缺失，构建中止"
             exit 1
