@@ -154,6 +154,14 @@ def check_neg(sel, pkg_db, neg):
 
 
 def check_intended(sel, pkg_db):
+    """
+    判定包名是否存在。两个来源，命中任一即认为存在：
+      1) tmp/.config-package.in 里有 config PACKAGE_<name>
+      2) .config 里有 CONFIG_PACKAGE_<name>=y（kconfig 已经认可它）
+    第 2 条是必需的兜底：kmod 类包（kmod-mt_wifi / kmod-warp / wifi-dats 等）
+    在 .config-package.in 里的呈现方式与普通包不同，只查 1) 会误报。
+    而"名字打错"的包，两个地方都不会出现，仍然会被抓出来。
+    """
     if not os.path.isfile(INTENDED):
         return [], ["(未找到 %s，跳过)" % INTENDED]
     problems = []
@@ -161,8 +169,9 @@ def check_intended(sel, pkg_db):
         name = ln.strip()
         if not name or name.startswith("#"):
             continue
-        if name not in pkg_db:
-            problems.append(name)
+        if name in pkg_db or name in sel:
+            continue
+        problems.append(name)
     return problems, []
 
 
