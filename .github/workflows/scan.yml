@@ -1,0 +1,136 @@
+name: 穷举扫描-必然失败的项
+
+on:
+  push:
+    paths:
+      - '.github/workflows/scan.yml'
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: 下载驱动源码与内核头文件
+        run: |
+          set -e
+          cd /tmp
+          echo "== 驱动源码 7.6.7.3 =="
+          curl -sSL -o drv.tar.xz "https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/openwrt-21.02/dl/mt79xx_20250408-705eb4.tar.xz"
+          mkdir -p drv && tar -xf drv.tar.xz -C drv
+          echo "驱动解压完成: $(du -sh drv | cut -f1)"
+
+          echo "== Linux 6.12 内核源码（只取头文件）=="
+          curl -sSL -o k.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz"
+          ls -l k.tar.xz
+          mkdir -p k
+          tar -xf k.tar.xz -C k linux-6.12/include linux-6.12/arch/arm64/include linux-6.12/scripts 2>/dev/null || true
+          echo "内核头文件解压完成"
+          ls k/linux-6.12/include | head -5
+
+      - name: 穷举 1：宏——驱动用了但驱动和内核都没定义的
+        run: |
+          cd /tmp
+          python3 - <<'PY'
+          import re, pathlib, collections, sys
+
+          drv = pathlib.Path('drv')
+          kern = pathlib.Path('k/linux-6.12')
+
+          # 1) 驱动树中所有 #define 的名字
+          def defs(root):
+              out = set()
+              for p in root.rglob('*'):
+                  if p.suffix not in ('.h', '.c'): continue
+                  try: t = p.read_text(errors='ignore')
+                  except: continue
+                  out.update(re.findall(r'^\s*#\s*define\s+([A-Za-z_]\w*)', t, re.M))
+              return out
+
+          drv_defs = defs(drv)
+          kern_defs = defs(kern) if kern.exists() else set()
+          print(f"驱动内 #define 数量: {len(drv_defs)}")
+          print(f"内核头文件 #define 数量: {len(kern_defs)}")
+
+          # 2) 驱动 .c 里当成宏用的大写标识符（排除已知标准/编译器内建）
+          ALLOW = {
+              'NULL','EOF','CHAR_BIT','INT_MAX','UINT_MAX','INT_MIN','SIZE_MAX',
+              'EINVAL','ENOMEM','ENODEV','EBUSY','EAGAIN','ENOENT','EIO','EPERM',
+              'EEXIST','EOPNOTSUPP','ENOTSUPP','ETIMEDOUT','ENOSPC','EINTR','EFAULT',
+              'ENOTTY','ERANGE','ENOSYS','EADDRINUSE','EHOSTUNREACH','ENETDOWN',
+              'IFNAMSIZ','ETH_ALEN','ETH_HLEN','ETH_P_ALL','ETH_P_IP','ETH_P_IPV6',
+              'ETH_P_ARP','ETH_P_8021Q','IFNAMSIZ','KERN_ERR','KERN_INFO','KERN_WARNING',
+              'KERN_DEBUG','GFP_ATOMIC','GFP_KERNEL','IRQ_NONE','IRQ_HANDLED',
+              'NET_RX_DROP','NET_RX_SUCCESS','CHECKSUM_NONE','CHECKSUM_UNNECESSARY',
+              'SOCK_DGRAM','SOCK_STREAM','AF_INET','AF_INET6','PF_INET','PF_INET6',
+              'SOL_SOCKET','SO_REUSEADDR','TCP_NODELAY','MSG_DONTWAIT','MSG_NOSIGNAL',
+              'HZ','PAGE_SIZE','PAGE_SHIFT','BITS_PER_LONG','__init','__exit','__user',
+              'EXPORT_SYMBOL','EXPORT_SYMBOL_GPL','MODULE_LICENSE','MODULE_AUTHOR',
+              'MODULE_DESCRIPTION','MODULE_VERSION','MODULE_DEVICE_TABLE','THIS_MODULE',
+              'ARRAY_SIZE','container_of','offsetof','BIT','GENMASK','DIV_ROUND_UP',
+              'PRId64','PRIu64','PRIx64','PRIu32','PRId32','PRIx32','PRId8','PRIu8',
+              'SCNx64','SCNd64','SCNu64','UINT8_MAX','UINT16_MAX','UINT32_MAX','UINT64_MAX',
+              'INT8_MAX','INT16_MAX','INT32_MAX','INT64_MAX','ULONG_MAX','ERANGE',
+          }
+          use = collections.defaultdict(list)
+          pat = re.compile(r'(?<![\w.>"\'])\b([A-Z][A-Z0-9_]{4,})\b')
+          for p in drv.rglob('*.c'):
+              try: lines = p.read_text(errors='ignore').splitlines()
+              except: continue
+              for i, ln in enumerate(lines, 1):
+                  s = re.sub(r'/\*.*?\*/', '', ln)
+                  s = re.sub(r'//.*', '', s)
+                  s = re.sub(r'"[^"]*"', '""', s)
+                  for m in pat.findall(s):
+                      use[m].append((str(p), i))
+
+          missing = {}
+          for name, locs in use.items():
+              if name in drv_defs or name in kern_defs or name in ALLOW: continue
+              missing[name] = locs
+
+          print(f"\n★ 驱动用了、但驱动树和内核头文件都没有定义的宏：{len(missing)} 个")
+          for name in sorted(missing, key=lambda n: -len(missing[n])):
+              locs = missing[name]
+              files = sorted({f for f, _ in locs})
+              print(f"\n  {name}   使用 {len(locs)} 次，涉及 {len(files)} 个文件")
+              for f in files[:3]:
+                  print(f"      {f}")
+          pathlib.Path('/tmp/missing_macros.txt').write_text("\n".join(sorted(missing)))
+          PY
+          echo "== 名单已存 /tmp/missing_macros.txt =="
+
+      - name: 穷举 2：被 6.x 内核移除/改签名、而驱动还在用的 API
+        run: |
+          cd /tmp
+          echo "===== 逐个检索已知高危 API 在驱动里的使用 ====="
+          for api in netif_rx_ni class_create device_create timer_setup del_timer_sync \
+                     strlcpy strlcat ioremap_nocache pci_alloc_consistent \
+                     get_monotonic_boottime do_gettimeofday \
+                     proc_create proc_create_single kthread_create \
+                     send_sig force_sig pcie_get_mps pcie_set_mps \
+                     cfg80211_get_station ieee80211_get_channel_khz \
+                     skb_pull_rcsum eth_type_trans_fake skb_put_data \
+                     ktime_get_ts64 timekeeping_ts64_to_timespec64 ; do
+            c=$(grep -rn "\b${api}\s*(" drv 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$c" != "0" ]; then
+              echo "--- $api : $c 处 ---"
+              grep -rn "\b${api}\s*(" drv 2>/dev/null | head -6
+            fi
+          done
+
+      - name: 穷举 3：PRECAL 家族所在的守卫链（确认 8 开关关闭后是否还会编到）
+        run: |
+          cd /tmp
+          echo "===== 每个 PRECAL 家族宏的首个使用点，向上找守卫链 ====="
+          for m in PRE_CAL_SIZE_ONE_CARD PRECALPART_OFFSET DCOC_IMAGE_SIZE TXDPD_IMAGE1_SIZE DPDPART1_OFFSET; do
+            echo "======== $m ========"
+            hit=$(grep -rn "\b$m\b" drv 2>/dev/null | head -1)
+            echo "首个使用: $hit"
+            f=$(echo "$hit" | cut -d: -f1); l=$(echo "$hit" | cut -d: -f2)
+            if [ -n "$f" ] && [ -n "$l" ]; then
+              echo "-- 该行之前最近的 10 条预处理指令 --"
+              head -n "$l" "$f" | grep -nE "^[[:space:]]*#[[:space:]]*(if|ifdef|ifndef|elif|else|endif)" | tail -10
+            fi
+            echo
+          done
