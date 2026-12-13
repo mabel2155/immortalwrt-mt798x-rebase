@@ -134,3 +134,28 @@ jobs:
             fi
             echo
           done
+
+      - name: 穷举 4：核对高危 API 在 6.12 内核里到底还在不在
+        run: |
+          cd /tmp
+          echo "===== 逐个查内核头文件里的声明 ====="
+          for api in netif_rx_ni strlcpy strlcat ioremap_nocache pci_alloc_consistent \
+                     do_gettimeofday kthread_create timer_setup del_timer_sync \
+                     class_create device_create proc_create send_sig force_sig; do
+            n=$(grep -rn "\b${api}[[:space:]]*(" k/linux-6.12/include k/linux-6.12/arch/arm64/include 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$n" = "0" ]; then
+              echo "★ 不存在: $api   <-- 驱动若使用必报错"
+            else
+              echo "  存在:   $api  ($n 处声明/调用)"
+            fi
+          done
+
+          echo
+          echo "===== do_gettimeofday 具体位置 ====="
+          grep -rn "do_gettimeofday" k/linux-6.12/include 2>/dev/null | head -3
+          echo "===== strlcpy 具体位置 ====="
+          grep -rn "strlcpy" k/linux-6.12/include/linux/string.h 2>/dev/null | head -3
+          echo "===== ioremap_nocache 具体位置 ====="
+          grep -rn "ioremap_nocache" k/linux-6.12/include 2>/dev/null | head -3
+          echo "===== pci_alloc_consistent 具体位置 ====="
+          grep -rn "pci_alloc_consistent" k/linux-6.12/include 2>/dev/null | head -3
