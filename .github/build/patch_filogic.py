@@ -42,8 +42,11 @@ define Device/{DEV}
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
-  IMAGES := sysupgrade.bin
+  IMAGES := sysupgrade.bin factory.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+  # factory.bin = 纯 UBI 镜像（kernel/rootfs/rootfs_data 三卷），供 UBOOT web 恢复刷入。
+  # 对照实锤：SundayRX 的 factory.bin 即 UBI# 魔数 + 三卷结构（2026-12-14 解剖确认）。
+  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
 endef
 TARGET_DEVICES += {DEV}
 {MARK_END}
@@ -84,6 +87,8 @@ def main() -> int:
         f"define Device/{DEV}",
         f"TARGET_DEVICES += {DEV}",
         "KERNEL_IN_UBI := 1",
+        "IMAGES := sysupgrade.bin factory.bin",
+        "IMAGE/factory.bin := append-ubi | check-size",
         "mt7986a-xiaomi-redmi-router-ax6000-aurora",
         "SUPPORTED_DEVICES := xiaomi,redmi-router-ax6000",
     ):

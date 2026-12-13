@@ -180,6 +180,22 @@ jobs:
             'CONFIG_WARP_CHIPSET="mt7986"' \
             >> .config
 
+          # conninfra 驱动配置（第 26 轮真机重启循环的根因修复，2026-12-14 定案）：
+          # conninfra 的 Makefile 里 CONNINFRA_EMI_SUPPORT / CONNINFRA_AUTO_UP
+          # 两个开关 default n，此前从未显式设置。不开 EMI_SUPPORT：WED/WO 的
+          # 保留内存区（wo_emi/wo_ilm/wo_dlm/wo_boot）无人映射；不开 AUTO_UP：
+          # CONN 子系统不会自动上电。两者缺一 => WiFi MCU 无响应 =>
+          # fwdl 固件下载轮询 sync CR 永远 0x0 => 4.5ms/条无限刷屏 =>
+          # 日志缓冲冲爆 + 内核异常（panic_on_oops=1）=> 看门狗复位循环。
+          # 对照实锤：SundayRX 的 conninfra.ko 含 memory-region/自动上电代码，
+          # 第 26 轮的 conninfra.ko 只有 "not support EMI reservation"。
+          printf '%s\n' \
+            'CONFIG_MTK_CONNINFRA_APSOC=y' \
+            'CONFIG_MTK_CONNINFRA_APSOC_MT7986=y' \
+            'CONFIG_CONNINFRA_EMI_SUPPORT=y' \
+            'CONFIG_CONNINFRA_AUTO_UP=y' \
+            >> .config
+
           echo 'CONFIG_TARGET_ROOTFS_SQUASHFS=y' >> .config
           # 选包清单只写一次（包名），下面派生成 .config 行，并留给审计脚本核对存在性
           printf '%s\n' \
@@ -263,6 +279,10 @@ jobs:
             CONFIG_MTK_CHIP_MT7986 \
             CONFIG_MTK_DBDC_MODE \
             CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673 \
+            CONFIG_MTK_CONNINFRA_APSOC \
+            CONFIG_MTK_CONNINFRA_APSOC_MT7986 \
+            CONFIG_CONNINFRA_EMI_SUPPORT \
+            CONFIG_CONNINFRA_AUTO_UP \
           ; do
             if grep -qE "^${k}=y" .config; then
               echo "OK   ${k}"
