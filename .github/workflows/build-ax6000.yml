@@ -187,7 +187,6 @@ jobs:
             'CONFIG_PACKAGE_kmod-conninfra=y' \
             'CONFIG_PACKAGE_kmod-mediatek_hnat=y' \
             'CONFIG_PACKAGE_wifi-dats=y' \
-            'CONFIG_PACKAGE_wifi-profile=y' \
             'CONFIG_PACKAGE_hnat-detect=y' \
             'CONFIG_PACKAGE_libl1parser=y' \
             'CONFIG_PACKAGE_ucode-mod-l1parser=y' \
@@ -272,6 +271,18 @@ jobs:
           done
           echo "== 参考信息（不参与判定）=="
           grep -E "DEVICE_xiaomi|MTK_WIFI_SKU_TYPE|first_card|MTK_CHIP_MT7986|MTK_DBDC|MTK_MT_WIFI_DRIVER" .config || echo "(无匹配项)"
+          # 硬门：wifi-profile 与 mtwifi-cfg 互斥（mtwifi-cfg 声明 @!PACKAGE_wifi-profile）
+          # 两者同选会导致 package/install 阶段文件冲突：
+          #   ERROR: wifi-profile-1: trying to overwrite sbin/wifi owned by wifi-scripts
+          if grep -qE "^CONFIG_PACKAGE_wifi-profile=y" .config; then
+            echo "::error::wifi-profile 被选中，会与 wifi-scripts 抢 /sbin/wifi"
+            exit 1
+          fi
+          for must in CONFIG_PACKAGE_mtwifi-cfg CONFIG_PACKAGE_wifi-scripts CONFIG_PACKAGE_wifi-dats; do
+            grep -qE "^${must}=y" .config || { echo "::error::缺少 ${must}=y"; exit 1; }
+          done
+          echo "OK   wifi-profile 未选；mtwifi-cfg / wifi-scripts / wifi-dats 齐全"
+
           # 硬门：这 8 个开关必须全部关闭，任一为 y 都可能让 mt_wifi 编译失败
           GATE_FAIL=0
           for sym in \
