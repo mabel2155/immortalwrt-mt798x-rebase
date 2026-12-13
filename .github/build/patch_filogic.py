@@ -29,6 +29,11 @@ define Device/{DEV}
   DEVICE_VENDOR := Xiaomi
   DEVICE_MODEL := Redmi Router AX6000
   DEVICE_VARIANT := (Aurora stock layout)
+  # sysupgrade tar 包内目录名 = sysupgrade-$(BOARD_NAME 或 DEVICE_NAME)。
+  # 本机 board_name 是 xiaomi,redmi-router-ax6000（无后缀），nand_do_platform_check
+  # 按它找 sysupgrade-xiaomi_redmi-router-ax6000/CONTROL；不带这条时目录名是
+  # …-aurora/，对不上 → "invalid sysupgrade file"（第 23/25 轮页面校验失败的真因）。
+  BOARD_NAME := xiaomi,redmi-router-ax6000
   DEVICE_DTS := mt7986a-xiaomi-redmi-router-ax6000-aurora
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := kmod-leds-ws2812b
