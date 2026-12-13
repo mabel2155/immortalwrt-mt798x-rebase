@@ -307,26 +307,31 @@ jobs:
 
       - name: '[10] 编译'
         run: |
-          # 不设 set -e / pipefail：这一段的全部目的就是「无论成败都把真相打出来」
+          # 关键：GitHub 默认就是 bash -e，所以必须显式 set +e，
+          # 否则 make 一失败整段脚本立刻退出，后面所有诊断代码根本跑不到。
+          # 第 12、13 轮"日志为空"就是这个原因，不是日志文件的问题。
+          set +e
+          LOG="$GITHUB_WORKSPACE/build.log"
+          VLOG="$GITHUB_WORKSPACE/build-verbose.log"
           echo "编译开始 $(date -u '+%F %T UTC')"
           df -h / | tail -1
-          free -m | head -2
-          LOG="$GITHUB_WORKSPACE/build.log"
+
           make -j$(nproc) > "$LOG" 2>&1
           RC=$?
-          echo "make 退出码 = $RC"
-          echo "日志字节数 = $(wc -c < "$LOG")  行数 = $(wc -l < "$LOG")"
-          df -h / | tail -1
+          echo "make 退出码 = $RC   日志 = $(wc -c < "$LOG") 字节 / $(wc -l < "$LOG") 行"
+
           if [ "$RC" -ne 0 ]; then
-            echo "::error::编译失败 rc=$RC"
-            echo "===== 失败包（ERROR: 行）====="
-            grep -aoE "ERROR: package/[^ ]+ failed to build" "$LOG" | sort -u || echo "(无此类行)"
-            echo "===== 任何 *** / Error 行（末 30 条）====="
-            grep -aE "\*\*\*|error:|Error [0-9]" "$LOG" | tail -30 || echo "(无)"
-            echo "===== 直接输出日志末尾 300 行（不依赖 tail 是否有效）====="
-            tail -n 300 "$LOG" | cat -v | cut -c1-300
-            echo "===== 末尾 30KB（按字节，防止行数异常）====="
-            tail -c 30000 "$LOG" | cat -v | cut -c1-300
+            echo "::error::首次编译失败 rc=$RC，开始增量 -j1 V=s 重跑以抓真实错误"
+            # 增量重跑：已完成的包有 stamp 不会重编，只会在真正失败的那一步详细报错
+            make -j1 V=s > "$VLOG" 2>&1
+            RC2=$?
+            echo "增量重跑退出码 = $RC2   日志 = $(wc -l < "$VLOG") 行"
+            echo "===== 真实错误（error/Error/ERROR/失败）====="
+            grep -anE "error:|Error [0-9]|ERROR:|failed|No such file|not found" "$VLOG" | tail -40
+            echo "===== 增量日志末尾 200 行 ====="
+            tail -n 200 "$VLOG" | cat -v | cut -c1-300
+            echo "===== 首轮日志末尾 40 行 ====="
+            tail -n 40 "$LOG" | cat -v | cut -c1-300
             exit 1
           fi
           echo "编译完成 $(date -u '+%F %T UTC')"
@@ -337,7 +342,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            build-verbose.log
           if-no-files-found: warn
 
       - name: '[11] 收集产物'
