@@ -159,3 +159,24 @@ jobs:
           grep -rn "ioremap_nocache" k/linux-6.12/include 2>/dev/null | head -3
           echo "===== pci_alloc_consistent 具体位置 ====="
           grep -rn "pci_alloc_consistent" k/linux-6.12/include 2>/dev/null | head -3
+
+      - name: 穷举 5：打印这些 API 的真实调用形态（决定怎么补）
+        run: |
+          cd /tmp
+          for api in strlcpy ioremap_nocache pci_alloc_consistent do_gettimeofday; do
+            echo "================ $api 全部调用点 ================"
+            grep -rn "\b${api}\b" drv 2>/dev/null | head -12 | cut -c1-300
+          done
+
+          echo
+          echo "===== 驱动里是否声明了 struct timeval / timespec64 ====="
+          grep -rn "struct timeval" drv 2>/dev/null | head -12 | cut -c1-260
+          echo "--- timespec64 ---"
+          grep -rn "struct timespec64" drv 2>/dev/null | head -6 | cut -c1-260
+
+          echo
+          echo "===== 这些 API 出现在哪些 .c/.h（判断是否被编到）====="
+          for api in strlcpy ioremap_nocache pci_alloc_consistent do_gettimeofday; do
+            echo "--- $api ---"
+            grep -rl "\b${api}\b" drv 2>/dev/null | sed 's|^drv/||' | head -12
+          done
