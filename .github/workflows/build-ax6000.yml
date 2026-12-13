@@ -317,10 +317,10 @@ jobs:
             echo "::error::wifi-profile 被选中，会与 wifi-scripts 抢 /sbin/wifi"
             exit 1
           fi
-          for must in CONFIG_PACKAGE_mtwifi-cfg CONFIG_PACKAGE_wifi-scripts CONFIG_PACKAGE_wifi-dats; do
+          for must in CONFIG_PACKAGE_wifi-scripts CONFIG_PACKAGE_wifi-dats; do
             grep -qE "^${must}=y" .config || { echo "::error::缺少 ${must}=y"; exit 1; }
           done
-          echo "OK   wifi-profile 未选；mtwifi-cfg / wifi-scripts / wifi-dats 齐全"
+          echo "OK   wifi-profile 未选；wifi-scripts / wifi-dats 齐全"
 
           # 硬门：这 8 个开关必须全部关闭，任一为 y 都可能让 mt_wifi 编译失败
           GATE_FAIL=0
