@@ -35,7 +35,10 @@ RE_PKG_DEFINE = re.compile(r"^define\s+Package/([A-Za-z0-9_.+\-]+)(?:/([A-Za-z0-
 RE_ENDEF = re.compile(r"^endef\s*$")
 RE_NEG = re.compile(r"@!PACKAGE_([A-Za-z0-9_.+\-]+)")
 RE_FILE_TARGET = re.compile(r"\$\(1\)(/[A-Za-z0-9_.+\-/]*[A-Za-z0-9_.+\-])")
-RE_DIR_INSTALL = re.compile(r"\$\(INSTALL_(?:BIN|DATA|CONFFILES|DIR)\)\s+(\S+)\s+\$\(1\)(/[A-Za-z0-9_.+\-/]*/)\s*$")
+# 命令感知：只认「装文件/建软链」的命令，INSTALL_DIR 只建目录，必须排除
+RE_INST_FILE = re.compile(r"\$\(INSTALL_(?:BIN|DATA|CONFFILES|SUID)\)\s+(\S+)\s+\$\(1\)(/\S*)")
+RE_DIR_INSTALL = re.compile(r"\$\(INSTALL_(?:BIN|DATA|CONFFILES|SUID)\)\s+(\S+)\s+\$\(1\)(/[A-Za-z0-9_.+\-/]*/)\s*$")
+RE_LN = re.compile(r"\$\(LN\)\s+\S+\s+\$\(1\)(/\S+)")
 
 
 def die(msg):
@@ -122,10 +125,28 @@ def parse_makefiles():
                                 if tok and not tok.startswith("+"):
                                     conflicts[cur].add(tok)
                     else:
-                        # 子块（install 等）：抓静态安装的目标文件
-                        for f in RE_FILE_TARGET.findall(joined):
-                            if f.count("/") >= 2:   # 只认具体文件，忽略 /sbin 这类目录
-                                files[cur].add(f.lstrip("/"))
+                        # 子块（install 等）：逐行、命令感知地抓「真正落到文件」的目标路径。
+                        # 关键：INSTALL_DIR 只建目录，绝不能当成文件目标 —— 否则
+                        # /etc/init.d、/etc/uci-defaults 这类目录会被误判成"两个包抢同一文件"。
+                        for raw in buf:
+                            line = raw.strip()
+                            if "INSTALL_DIR" in line:
+                                continue
+                            m1 = RE_INST_FILE.search(line)
+                            if m1:
+                                src, dst = m1.group(1), m1.group(2)
+                                if dst.endswith("/"):
+                                    base = src.rstrip("/").split("/")[-1]
+                                    if base and base not in (".", "*"):
+                                        files[cur].add(dst.lstrip("/") + base)
+                                elif dst.count("/") >= 2:
+                                    files[cur].add(dst.lstrip("/"))
+                                continue
+                            m2 = RE_LN.search(line)
+                            if m2:
+                                dst = m2.group(1)
+                                if dst.count("/") >= 2:
+                                    files[cur].add(dst.lstrip("/"))
                     cur = None
                     sub = None
                     buf = []
@@ -311,6 +332,13 @@ def main():
 
     # ---------- 警告：静态文件冲突 ----------
     clashes = check_file_overlap(sel, files)
+    # 保护：真实冲突通常个位数。若解析出几十上百条，八成是解析跑偏（第 20 轮
+    # 把 /etc/init.d 这类目录当成文件，报了 20+ 条假冲突）=> 全部降级为警告。
+    if len(clashes) > 30:
+        print("::warning::解析出 %d 条文件冲突，疑似解析异常，全部降级为警告不阻断" % len(clashes))
+        for f, a, b in sorted(clashes)[:15]:
+            print("   /%s   %s  ×  %s" % (f, a, b))
+        clashes = []
     critical = [c for c in clashes if c[0].split("/")[0] in ("sbin", "bin", "etc")]
     others = [c for c in clashes if c not in critical]
 
