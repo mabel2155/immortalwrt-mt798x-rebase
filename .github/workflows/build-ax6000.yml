@@ -307,22 +307,38 @@ jobs:
 
       - name: '[10] 编译'
         run: |
-          set -o pipefail
+          # 不设 set -e / pipefail：这一段的全部目的就是「无论成败都把真相打出来」
           echo "编译开始 $(date -u '+%F %T UTC')"
-          if ! make -j$(nproc) > /tmp/build.log 2>&1; then
-            echo "::error::编译失败"
-            echo "===== 失败包 ====="
-            grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | sort -u || true
-            PKG=$(grep -oE "ERROR: package/[^ ]+ failed to build" /tmp/build.log | head -1 | sed 's/^ERROR: //; s/ failed to build$//')
-            if [ -n "$PKG" ]; then
-              echo "===== V=s 重编 $PKG ====="
-              make -j1 V=s "$PKG/compile" 2>&1 | grep -E "error:|Error [0-9]|Applying patch|Reversed|fetch" | tail -30 || true
-            fi
-            tail -40 /tmp/build.log
+          df -h / | tail -1
+          free -m | head -2
+          LOG="$GITHUB_WORKSPACE/build.log"
+          make -j$(nproc) > "$LOG" 2>&1
+          RC=$?
+          echo "make 退出码 = $RC"
+          echo "日志字节数 = $(wc -c < "$LOG")  行数 = $(wc -l < "$LOG")"
+          df -h / | tail -1
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::编译失败 rc=$RC"
+            echo "===== 失败包（ERROR: 行）====="
+            grep -aoE "ERROR: package/[^ ]+ failed to build" "$LOG" | sort -u || echo "(无此类行)"
+            echo "===== 任何 *** / Error 行（末 30 条）====="
+            grep -aE "\*\*\*|error:|Error [0-9]" "$LOG" | tail -30 || echo "(无)"
+            echo "===== 直接输出日志末尾 300 行（不依赖 tail 是否有效）====="
+            tail -n 300 "$LOG" | cat -v | cut -c1-300
+            echo "===== 末尾 30KB（按字节，防止行数异常）====="
+            tail -c 30000 "$LOG" | cat -v | cut -c1-300
             exit 1
           fi
           echo "编译完成 $(date -u '+%F %T UTC')"
-          tail -10 /tmp/build.log
+          tail -10 "$LOG"
+
+      - name: '[10.9] 失败时上传编译日志'
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
 
       - name: '[11] 收集产物'
         run: |
