@@ -203,3 +203,13 @@ jobs:
           grep -n "LINUX_VERSION_CODE" drv/mt_wifi/include/os/rt_linux.h 2>/dev/null | head -20
           echo "--- rt_drv.h ---"
           grep -n "LINUX_VERSION_CODE" drv/mt_wifi/include/os/rt_drv.h 2>/dev/null | head -20
+
+      - name: 穷举 7：struct timeval 在 6.12 内核里是否还存在
+        run: |
+          cd /tmp
+          echo "===== 内核头文件里 struct timeval 的定义 ====="
+          grep -rn "struct timeval {" k/linux-6.12/include k/linux-6.12/arch/arm64/include 2>/dev/null | head -5
+          echo "===== 内核头文件里 timeval 的所有出现（前 15）====="
+          grep -rn "timeval" k/linux-6.12/include 2>/dev/null | grep -v "old_timeval32" | head -15
+          echo "===== __kernel_old_timeval ====="
+          grep -rn "__kernel_old_timeval" k/linux-6.12/include 2>/dev/null | head -5
