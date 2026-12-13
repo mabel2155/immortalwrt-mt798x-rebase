@@ -42,6 +42,11 @@ define Device/{DEV}
   BLOCKSIZE := 128k
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
+  # IMAGE_SIZE 必须显式声明：factory.bin 的 check-size 用它当上限。
+  # 第 27 轮实测教训：缺这行时 $(IMAGE_SIZE) 为空 => check-size 上限按 0 =>
+  # 16.6MB 的 factory 镜像被判 "too big: 16646144 > 0" 而丢弃（WARNING 不阻断）。
+  # 112640k = 110MiB，与实机 ubi 分区容量一致。
+  IMAGE_SIZE := 112640k
   IMAGES := sysupgrade.bin factory.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
   # factory.bin = 纯 UBI 镜像（kernel/rootfs/rootfs_data 三卷），供 UBOOT web 恢复刷入。
