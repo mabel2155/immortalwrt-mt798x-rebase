@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+选包一致性静态审计（在编译前运行，把"打包阶段才会炸"的错误提前到 3 分钟内）
+
+检查项：
+  [硬门 1] 互斥声明：包 A 的 DEPENDS 里写了 @!PACKAGE_B，而 .config 同时选了 A 和 B
+           —— 第 15 轮的死因就是这一类（mtwifi-cfg 声明 @!PACKAGE_wifi-profile）
+  [硬门 2] 显式选包存在性：我们打算选的每个包必须真的存在于 tmp/.config-package.in
+           —— 防"名字打错被 kconfig 静默忽略"
+  [硬门 3] 设备包存在性：本机设备定义里的 DEVICE_PACKAGES 每项必须存在
+           —— 防"镜像生成的最后一步才发现缺包"
+  [警告]   文件安装冲突：两个被选中的包把同一个路径写成静态安装目标
+           —— 这类冲突只有 package/install 才会暴露，这里做启发式提示，不阻断
+
+设计原则：
+  - 任何解析异常都 fail-open（只提示，不阻断），避免误杀正常构建
+  - 只有 1/2/3 三项确定性命中才 exit 1
+"""
+
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
+# 允许从工作区根目录运行
+WORK = os.getcwd()
+
+PKG_IN = os.path.join(WORK, "tmp", ".config-package.in")
+CONFIG = os.path.join(WORK, ".config")
+FILOGIC_MK = os.path.join(WORK, "target/linux/mediatek/image/filogic.mk")
+INTENDED = "/tmp/intended_packages.txt"
+
+RE_PKG_DEFINE = re.compile(r"^define\s+Package/([A-Za-z0-9_.+\-]+)(?:/([A-Za-z0-9_.+\-]+))?\s*$")
+RE_ENDEF = re.compile(r"^endef\s*$")
+RE_NEG = re.compile(r"@!PACKAGE_([A-Za-z0-9_.+\-]+)")
+RE_FILE_TARGET = re.compile(r"\$\(1\)(/[A-Za-z0-9_.+\-/]*[A-Za-z0-9_.+\-])")
+
+
+def die(msg):
+    print("::error::" + msg)
+    sys.exit(1)
+
+
+def read_lines(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def load_selected():
+    """返回 .config 中被选中的包名集合"""
+    sel = set()
+    for ln in read_lines(CONFIG):
+        m = re.match(r"\s*CONFIG_PACKAGE_([^=]+)=y\s*$", ln)
+        if m:
+            sel.add(m.group(1))
+    return sel
+
+
+def load_pkg_db():
+    """tmp/.config-package.in 里所有的 config PACKAGE_xxx 名字"""
+    db = set()
+    for ln in read_lines(PKG_IN):
+        m = re.match(r"\s*config\s+PACKAGE_(\S+)\s*$", ln)
+        if m:
+            db.add(m.group(1))
+    return db
+
+
+def parse_makefiles():
+    """
+    扫描 package/ 与 feeds/ 下的 Makefile，提取：
+      neg[name] = set(被 A 显式排斥的包)
+      conflicts[name] = set(CONFLICTS 声明)
+      files[name] = set(静态安装的绝对路径)
+    """
+    neg = {}
+    conflicts = {}
+    files = {}
+
+    roots = [os.path.join(WORK, "package"), os.path.join(WORK, "feeds")]
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            if "Makefile" not in filenames:
+                continue
+            path = os.path.join(dirpath, "Makefile")
+            try:
+                text = read_lines(path)
+            except Exception:
+                continue
+            cur = None
+            sub = None          # None=主块；"install" 等=子块
+            buf = []
+            for ln in text:
+                m = RE_PKG_DEFINE.match(ln)
+                if m:
+                    cur = m.group(1)
+                    sub = m.group(2)      # 可能是 install / description
+                    buf = []
+                    neg.setdefault(cur, set())
+                    conflicts.setdefault(cur, set())
+                    files.setdefault(cur, set())
+                    continue
+                if cur is None:
+                    continue
+                if RE_ENDEF.match(ln):
+                    joined = " ".join(x.rstrip("\\").strip() for x in buf)
+                    if sub is None:
+                        # 主块：解析互斥与 CONFLICTS
+                        for n in RE_NEG.findall(joined):
+                            neg[cur].add(n)
+                        mc = re.search(r"CONFLICTS\s*:?=\s*([^\n]+)", joined)
+                        if mc:
+                            for tok in re.split(r"[\s,]+", mc.group(1)):
+                                tok = tok.strip()
+                                if tok and not tok.startswith("+"):
+                                    conflicts[cur].add(tok)
+                    else:
+                        # 子块（install 等）：抓静态安装的目标文件
+                        for f in RE_FILE_TARGET.findall(joined):
+                            if f.count("/") >= 2:   # 只认具体文件，忽略 /sbin 这类目录
+                                files[cur].add(f.lstrip("/"))
+                    cur = None
+                    sub = None
+                    buf = []
+                    continue
+                buf.append(ln)
+    return neg, conflicts, files
+
+
+def check_neg(sel, pkg_db, neg):
+    bad = []
+    for a, bs in neg.items():
+        if a not in sel:
+            continue
+        for b in bs:
+            if b in sel:
+                bad.append((a, b, "DEPENDS 里的 @!PACKAGE_%s" % b))
+    return bad
+
+
+def check_intended(sel, pkg_db):
+    if not os.path.isfile(INTENDED):
+        return [], ["(未找到 %s，跳过)" % INTENDED]
+    problems = []
+    for ln in read_lines(INTENDED):
+        name = ln.strip()
+        if not name or name.startswith("#"):
+            continue
+        if name not in pkg_db:
+            problems.append(name)
+    return problems, []
+
+
+def check_device_packages(pkg_db):
+    """解析我们注入的设备定义里的 DEVICE_PACKAGES"""
+    if not os.path.isfile(FILOGIC_MK):
+        return [], ["(未找到 filogic.mk，跳过设备包检查)"]
+    lines = read_lines(FILOGIC_MK)
+    joined = " ".join(x.rstrip("\\").strip() for x in lines)
+    m = re.search(
+        r"define\s+Device/([A-Za-z0-9_.+\-]*aurora[A-Za-z0-9_.+\-]*)(.*?)endef",
+        joined,
+        re.S,
+    )
+    if not m:
+        return [], ["(未匹配到 aurora 设备定义，跳过设备包检查)"]
+    dev = m.group(1)
+    body = m.group(2)
+    md = re.search(r"DEVICE_PACKAGES\s*:?=\s*([^\n]*)", body)
+    if not md:
+        return [], []
+    missing = []
+    for tok in md.group(1).split():
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.startswith("-"):
+            continue
+        name = tok.lstrip("+")
+        if name not in pkg_db:
+            missing.append(name)
+    return [(dev, x) for x in missing], []
+
+
+def check_file_overlap(sel, files):
+    owner = {}
+    clashes = []
+    for pkg in sel:
+        for f in files.get(pkg, ()):
+            prev = owner.get(f)
+            if prev and prev != pkg:
+                clashes.append((f, prev, pkg))
+            else:
+                owner[f] = pkg
+    return clashes
+
+
+def main():
+    print("===== 选包一致性静态审计 =====")
+    if not os.path.isfile(CONFIG):
+        print("WARN  未找到 .config，跳过全部检查")
+        return
+
+    sel = load_selected()
+    pkg_db = load_pkg_db()
+    print("已选包数量: %d   .config-package.in 条目: %d" % (len(sel), len(pkg_db)))
+    if not pkg_db:
+        print("WARN  tmp/.config-package.in 为空或不存在，跳过存在性检查")
+
+    neg, conflicts, files = parse_makefiles()
+    print("解析 Makefile: 互斥声明 %d 个包 / CONFLICTS 声明 %d 个包 / 静态文件目标 %d 个包"
+          % (len(neg), len(conflicts), len(files)))
+
+    # ---------- 硬门 1：@!PACKAGE_x 互斥 ----------
+    bad = check_neg(sel, pkg_db, neg)
+    if bad:
+        print("\n[硬门1] 互斥冲突 %d 处：" % len(bad))
+        for a, b, why in sorted(bad):
+            print("   %s  ×  %s     依据: %s" % (a, b, why))
+        print("::error::存在互斥包被同时选中，打包阶段必定失败")
+        sys.exit(1)
+    print("OK   [硬门1] 无 @!PACKAGE_ 互斥冲突")
+
+    # ---------- 硬门 2：显式选包存在性 ----------
+    if pkg_db:
+        miss, note = check_intended(sel, pkg_db)
+        for n in note:
+            print("WARN  " + n)
+        if miss:
+            print("\n[硬门2] 以下打算选的包不存在（名字打错会被 kconfig 静默忽略）：")
+            for n in miss:
+                print("   " + n)
+            die("显式选包存在性校验失败")
+        print("OK   [硬门2] 显式选包全部存在")
+
+        # ---------- 硬门 3：设备包存在性 ----------
+        devmiss, dnote = check_device_packages(pkg_db)
+        for n in dnote:
+            print("WARN  " + n)
+        if devmiss:
+            print("\n[硬门3] 设备定义里引用了不存在的包：")
+            for dev, n in devmiss:
+                print("   设备 %s  →  %s" % (dev, n))
+            die("设备包存在性校验失败")
+        print("OK   [硬门3] 设备包全部存在")
+
+    # ---------- 警告：静态文件冲突 ----------
+    clashes = check_file_overlap(sel, files)
+    if clashes:
+        print("::warning::疑似文件安装冲突 %d 处（仅提示，不阻断）" % len(clashes))
+        print("\n[警告] 疑似文件安装冲突 %d 处（仅提示，不阻断）：" % len(clashes))
+        for f, a, b in sorted(clashes)[:20]:
+            print("   /%s   %s  ×  %s" % (f, a, b))
+    else:
+        print("OK   [警告] 未发现静态文件安装冲突")
+
+    print("\n全部硬门通过")
+
+
+if __name__ == "__main__":
+    main()
