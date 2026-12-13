@@ -180,3 +180,26 @@ jobs:
             echo "--- $api ---"
             grep -rl "\b${api}\b" drv 2>/dev/null | sed 's|^drv/||' | head -12
           done
+
+      - name: 穷举 6：待修 API 的逐行原文 + 驱动是否已自带兼容层
+        run: |
+          cd /tmp
+          echo "########## do_gettimeofday 全部 35 行 ##########"
+          grep -rn "do_gettimeofday" drv | sed 's|^drv/||' | cut -c1-240
+          echo
+          echo "########## 驱动是否已自带 getnstimeofday / ktime_get_real 兼容 ##########"
+          grep -rn "getnstimeofday\|ktime_get_real" drv | sed 's|^drv/||' | cut -c1-200 | head -20
+          echo
+          echo "########## strlcpy 全部行 ##########"
+          grep -rn "strlcpy" drv | sed 's|^drv/||' | cut -c1-240
+          echo
+          echo "########## ioremap_nocache 全部行 ##########"
+          grep -rn "ioremap_nocache" drv | sed 's|^drv/||' | cut -c1-240
+          echo
+          echo "########## pci_alloc_consistent 全部行 ##########"
+          grep -rn "pci_alloc_consistent" drv | sed 's|^drv/||' | cut -c1-240
+          echo
+          echo "########## 驱动里已有的 kernel 版本兼容段（rt_linux.h / rt_drv.h）##########"
+          grep -n "LINUX_VERSION_CODE" drv/mt_wifi/include/os/rt_linux.h 2>/dev/null | head -20
+          echo "--- rt_drv.h ---"
+          grep -n "LINUX_VERSION_CODE" drv/mt_wifi/include/os/rt_drv.h 2>/dev/null | head -20
