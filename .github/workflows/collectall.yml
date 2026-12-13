@@ -1,0 +1,170 @@
+name: 收集-一次性拿全 mt_wifi 编译错误
+'on':
+  push:
+    paths:
+    - .github/workflows/collectall.yml
+  workflow_dispatch: null
+jobs:
+  collect:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 1
+    - name: '[1] 源码身份'
+      run: 'set -e
+
+        echo "== commit =="
+
+        git rev-parse HEAD
+
+        git log -1 --format=''%h %ad %s'' --date=iso
+
+        echo "== 上游是否已有 ax6000 定义 =="
+
+        grep -n "xiaomi_redmi-router-ax6000" target/linux/mediatek/image/filogic.mk | head -20
+
+        echo "== 内核 =="
+
+        grep -n "KERNEL_PATCHVER" target/linux/mediatek/Makefile
+
+        echo "== 全局 KERNEL 定义（应为 fit）=="
+
+        sed -n ''/define Device\/Default/,/^endef/p'' target/linux/mediatek/image/Makefile
+
+        '
+    - name: '[2] 释放磁盘'
+      run: 'set -e
+
+        df -h / | tail -1
+
+        sudo rm -rf /usr/share/dotnet || true
+
+        sudo rm -rf /usr/local/lib/android || true
+
+        sudo rm -rf /opt/ghc || true
+
+        sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+
+        sudo rm -rf /usr/local/share/boost || true
+
+        sudo apt-get clean
+
+        echo "--- 扩容后 ---"
+
+        df -h / | tail -1
+
+        '
+    - name: '[3] 安装依赖'
+      run: "set -e\nsudo apt-get update -qq\nsudo apt-get install -y -qq \\\n  build-essential ccache ecj fastjar file g++ gawk gettext git \\\n  libelf-dev libncurses5-dev libncursesw5-dev libssl-dev python3 \\\n  python3-setuptools rsync swig unzip zlib1g-dev zstd subversion \\\n  device-tree-compiler bzip2 wget curl xz-utils cpio openssl \\\n  libreadline-dev time\ngcc --version | head -1\npython3 --version\n"
+    - name: '[4] 写入实机对齐 DTS'
+      run: "set -e\nDTS=target/linux/mediatek/dts/mt7986a-xiaomi-redmi-router-ax6000-aurora.dts\ncp -v .github/build/ax6000-aurora.dts \"$DTS\"\necho \"== 分区自验 ==\"\ngrep -nE 'label = |reg = <0x' \"$DTS\"\n# 硬门：有效配置行中不得出现 NMBM 属性（实机 erasesize 128K 且 dmesg 无该子系统）\n# 注意只匹配行首（注释里可能出现同名文字），避免误判\nif grep -nE '^[[:space:]]*mediatek,nmbm' \"$DTS\"; then\n  echo \"::error::DTS 有效行中不应出现 NMBM 属性（实机未使用 NMBM）\"\n  exit 1\nfi\ngrep -q 'reg = <0x600000 0x6e00000>' \"$DTS\" || {\n  echo \"::error::ubi 分区必须为 0x600000 0x6e00000\"; exit 1; }\ngrep -q 'compatible = \"xiaomi,redmi-router-ax6000\"' \"$DTS\" || {\n  echo \"::error::compatible 必须匹配实机 board_name\"; exit 1; }\necho \"DTS 校验通过\"\n"
+    - name: '[5] 注入设备定义'
+      run: 'set -e
+
+        python3 .github/build/patch_filogic.py
+
+        echo "== 注入结果 =="
+
+        sed -n ''/AX6000-AURORA-BEGIN/,/AX6000-AURORA-END/p'' target/linux/mediatek/image/filogic.mk
+
+        '
+    - name: '[5.6] 生成 netif_rx_ni 兼容补丁，放进 patches 目录'
+      run: "set -e\ncd /tmp\necho \"===== 下载闭源驱动源码包（Actions 内网速快，约 18MB）=====\"\ncurl -sSL -o mt.tar.xz \"https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/openwrt-21.02/dl/mt79xx_20250408-705eb4.tar.xz\"\nls -l mt.tar.xz\n\nrm -rf o w && mkdir -p o w\ntar -xf mt.tar.xz -C o\ncp -a o/. w/\n\necho \"===== 修改前：出现 netif_rx_ni 的文件 =====\"\ngrep -rln \"netif_rx_ni\" w || echo \"(无)\"\n\nfor f in $(grep -rl \"netif_rx_ni\" w); do\n  sed -i 's/netif_rx_ni(/netif_rx(/g' \"$f\"\ndone\n\necho \"===== 修改后应为空 =====\"\nif grep -rn \"netif_rx_ni\" w; then echo \"::error::仍有残留\"; exit 1; fi\n\necho \"===== 生成 unified diff =====\"\ndiff -ruN o w > fix.patch || true\nsed -i 's|^--- o/|--- a/|; s|^+++ w/|+++ b/|' fix.patch\necho \"补丁大小: $(wc -l < fix.patch) 行\"\nhead -30 fix.patch\n\nPD=\"$GITHUB_WORKSPACE/package/mtk/drivers/mt_wifi/patches-7673\"\nls -d \"$PD\" || { echo \"::error::找不到 patches-7673 目录\"; exit 1; }\ncp fix.patch \"$PD/042-fix-netif-rx-ni-for-6.1.patch\"\necho \"===== 已放入 =====\"\
+        \nls -l \"$PD\" | tail -3\n"
+    - name: '[6] feeds update/install'
+      run: 'set -e
+
+        ./scripts/feeds update -a 2>&1 | tail -15
+
+        ./scripts/feeds install -a 2>&1 | tail -15
+
+        echo "feeds OK"
+
+        '
+    - name: '[7] 生成 .config'
+      run: "set -e\nrm -f .config\nprintf '%s\\n' \\\n  'CONFIG_TARGET_mediatek=y' \\\n  'CONFIG_TARGET_mediatek_filogic=y' \\\n  'CONFIG_TARGET_MULTI_PROFILE=n' \\\n  'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_xiaomi_redmi-router-ax6000-aurora=y' \\\n  > .config\nmake defconfig\n\n# 闭源 WiFi 配置：config.in 里 \"Choose First WiFi Interface\" 是 choice 且无 default，\n# 不显式指定会落到 FIRST_IF_NONE ⇒ 编出的 mt_wifi.ko 不含 MT7986 支持，WiFi 全废。\n# 下列配置取自 hanwckf/immortalwrt-mt798x (openwrt-21.02) 的\n# defconfig/mt7986-ax6000.config，为该项目官方验证过的 AX6000 闭源配置。\n# 25.12 里不存在的选项会被 make defconfig 自动丢弃，无副作用。\ncat .github/build/wifi-mt7986.config >> .config\n\n# warp 驱动配置：其 config.in 里 WARP_VERSION 的 default 条件是\n# TARGET_mediatek_mt7986，而 25.12 的 subtarget 已改名 filogic，\n# 该条件永不成立 => WARP_VERSION 落到最小值 1（MT7622 版本），\n# 用 MT7622 代码编 MT7986 内核必然失败（实测 warp failed to build）。\n# WARP_CHIPSET 默认还是 mt7988，装固件时会拷错芯片的 bin。\n# 以下 5 项取自 hanwckf 官方 defconfig/mt7986-ax6000.config。\nprintf '%s\\n' \\\n  'CONFIG_WARP_VERSION=2' \\\n\
+        \  'CONFIG_WARP_DBG_SUPPORT=y' \\\n  'CONFIG_WED_HW_RRO_SUPPORT=y' \\\n  'CONFIG_WARP_MEMORY_LEAK_DBG=y' \\\n  'CONFIG_WARP_CHIPSET=\"mt7986\"' \\\n  >> .config\n\nprintf '%s\\n' \\\n  'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \\\n  'CONFIG_PACKAGE_kmod-mt_wifi=y' \\\n  'CONFIG_PACKAGE_kmod-warp=y' \\\n  'CONFIG_PACKAGE_kmod-conninfra=y' \\\n  'CONFIG_PACKAGE_kmod-mediatek_hnat=y' \\\n  'CONFIG_PACKAGE_wifi-dats=y' \\\n  'CONFIG_PACKAGE_wifi-profile=y' \\\n  'CONFIG_PACKAGE_hnat-detect=y' \\\n  'CONFIG_PACKAGE_libl1parser=y' \\\n  'CONFIG_PACKAGE_ucode-mod-l1parser=y' \\\n  'CONFIG_PACKAGE_mtwifi-cfg=y' \\\n  'CONFIG_PACKAGE_mtwifi-cfg-ucode=y' \\\n  'CONFIG_PACKAGE_luci-app-mtwifi-cfg=y' \\\n  'CONFIG_PACKAGE_luci-app-turboacc-mtk=y' \\\n  'CONFIG_PACKAGE_luci=y' \\\n  'CONFIG_PACKAGE_ppp=y' \\\n  'CONFIG_PACKAGE_ppp-mod-pppoe=y' \\\n  'CONFIG_PACKAGE_kmod-pppoe=y' \\\n  'CONFIG_PACKAGE_kmod-nft-offload=y' \\\n  'CONFIG_PACKAGE_luci-i18n-base-zh-cn=y' \\\n  'CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y'\
+        \ \\\n  >> .config\nmake defconfig\n\n# 关键：强制关闭 6 个「默认 y 但会让闭源驱动编不过」的开关\n# 依据：hanwckf 官方 defconfig 与 FmikGy 成功构建的 config 里，\n#       这 6 项全部是 is not set，而 25.12 的 config.in 里全部 default y。\n# 其中 RLM_CAL_CACHE_SUPPORT / PRE_CAL_TRX_SET2_SUPPORT 任一为 y 都会\n# 打开 andes_mt.c 第 3516 行的 #if 块，里面用到 PRECALPART_OFFSET ——\n# 该宏在 7.6.7.3 整个源码包里不存在（已解包 grep 确认），必然编译失败。\n# SNIFFER_RADIOTAP_SUPPORT 打开还会多编 sniffer_radiotap.c（也用到旧内核 API）。\necho \"== 关闭前 ==\"\ngrep -E \"MTK_(PRE_CAL_TRX_SET[12]|RLM_CAL_CACHE|BAND_STEERING|MAC_REPEATER|MULTI_PROFILE|PCIE_ASPM_DYM_CTRL|SNIFFER_RADIOTAP)_SUPPORT\" .config || echo \"(未出现)\"\nfor sym in \\\n  PRE_CAL_TRX_SET1_SUPPORT \\\n  PRE_CAL_TRX_SET2_SUPPORT \\\n  RLM_CAL_CACHE_SUPPORT \\\n  BAND_STEERING \\\n  MAC_REPEATER_SUPPORT \\\n  MULTI_PROFILE_SUPPORT \\\n  PCIE_ASPM_DYM_CTRL_SUPPORT \\\n  SNIFFER_RADIOTAP_SUPPORT\ndo\n  sed -i -E \"s/^CONFIG_MTK_${sym}=y/# CONFIG_MTK_${sym} is not set/\" .config\ndone\necho \"== 关闭后（应全部为 is not set）==\"\ngrep -E \"MTK_(PRE_CAL_TRX_SET[12]|RLM_CAL_CACHE|BAND_STEERING|MAC_REPEATER|MULTI_PROFILE|PCIE_ASPM_DYM_CTRL|SNIFFER_RADIOTAP)_SUPPORT\"\
+        \ .config || echo \"(未出现)\"\n"
+    - name: '[8] 校验关键配置'
+      run: "set -e\nMISSING=0\nfor k in \\\n  CONFIG_PACKAGE_kmod-mt_wifi \\\n  CONFIG_PACKAGE_kmod-warp \\\n  CONFIG_PACKAGE_kmod-conninfra \\\n  CONFIG_PACKAGE_kmod-mediatek_hnat \\\n  CONFIG_PACKAGE_wifi-dats \\\n  CONFIG_PACKAGE_hnat-detect \\\n  CONFIG_PACKAGE_libl1parser \\\n  CONFIG_PACKAGE_ucode-mod-l1parser \\\n  CONFIG_PACKAGE_luci-app-turboacc-mtk \\\n  CONFIG_PACKAGE_luci \\\n  CONFIG_PACKAGE_ppp-mod-pppoe \\\n  CONFIG_MTK_WIFI_DRIVER \\\n  CONFIG_MTK_FIRST_IF_MT7986 \\\n  CONFIG_MTK_CHIP_MT7986 \\\n  CONFIG_MTK_DBDC_MODE \\\n  CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673 \\\n; do\n  if grep -qE \"^${k}=y\" .config; then\n    echo \"OK   ${k}\"\n  else\n    echo \"::error::缺少 ${k}=y\"\n    MISSING=$((MISSING+1))\n  fi\ndone\n# 字符串型关键项（芯片型号与 SKU 必须精确匹配实机）\nfor kv in \\\n  'CONFIG_MTK_WIFI_SKU_TYPE=\"AX6000\"' \\\n  'CONFIG_first_card_name=\"MT7986\"' \\\n; do\n  if grep -qF \"$kv\" .config; then\n    echo \"OK   ${kv}\"\n  else\n    echo \"::error::缺少 ${kv}\"\n    MISSING=$((MISSING+1))\n\
+        \  fi\ndone\necho \"== 参考信息（不参与判定）==\"\ngrep -E \"DEVICE_xiaomi|MTK_WIFI_SKU_TYPE|first_card|MTK_CHIP_MT7986|MTK_DBDC|MTK_MT_WIFI_DRIVER\" .config || echo \"(无匹配项)\"\n# 硬门：这 8 个开关必须全部关闭，任一为 y 都可能让 mt_wifi 编译失败\nGATE_FAIL=0\nfor sym in \\\n  PRE_CAL_TRX_SET1_SUPPORT \\\n  PRE_CAL_TRX_SET2_SUPPORT \\\n  RLM_CAL_CACHE_SUPPORT \\\n  BAND_STEERING \\\n  MAC_REPEATER_SUPPORT \\\n  MULTI_PROFILE_SUPPORT \\\n  PCIE_ASPM_DYM_CTRL_SUPPORT \\\n  SNIFFER_RADIOTAP_SUPPORT\ndo\n  if grep -qE \"^CONFIG_MTK_${sym}=y\" .config; then\n    echo \"::error::CONFIG_MTK_${sym} 仍为 y，与官方成功配置不一致\"\n    GATE_FAIL=1\n  fi\ndone\nif [ \"$GATE_FAIL\" -ne 0 ]; then\n  echo \"::error::闭源 WiFi 开关未对齐官方成功配置，中止\"\n  exit 1\nfi\necho \"OK   8 个风险开关已全部关闭，与 hanwckf/FmikGy 成功配置一致\"\n\nif [ \"$MISSING\" -ne 0 ]; then\n  echo \"::error::$MISSING 个关键包缺失，构建中止\"\n  exit 1\nfi\n"
+    - name: '[9] 下载源码包'
+      run: 'set -e
+
+        echo "下载开始 $(date -u ''+%F %T UTC'')"
+
+        make download -j8 2>&1 | tail -30
+
+        make download -j1 V=s 2>&1 | tail -15
+
+        echo "下载结束 $(date -u ''+%F %T UTC'')"
+
+        '
+    - name: '[A] host 工具与交叉工具链'
+      run: 'set -e
+
+        make -j$(nproc) tools/compile > /tmp/tools.log 2>&1 || { tail -60 /tmp/tools.log; exit 1; }
+
+        make -j$(nproc) toolchain/compile > /tmp/tc.log 2>&1 || { tail -80 /tmp/tc.log; exit 1; }
+
+        echo "host+tchain 完成 $(date -u +%T)"
+
+        '
+    - name: '[B] 编内核'
+      run: 'set -o pipefail
+
+        make -j$(nproc) target/linux/compile > /tmp/kern.log 2>&1 || { echo "::error::内核编译失败"; grep -aE "error:|Error [0-9]|ERROR:" /tmp/kern.log | tail -40; tail -c 20000 /tmp/kern.log; exit 1; }
+
+        echo "内核完成 $(date -u +%T)"
+
+        '
+    - name: '[C] 一次性收集 mt_wifi 的全部编译错误（不限制每文件报错数）'
+      run: '# 关键：-fmax-errors=0 = 单个文件不限报错数，k=继续编其它文件。
+
+        # 这样一次就能拿到「所有文件的全部错误」，而不是每次只看到第一个。
+
+        set -o pipefail
+
+        make -k -j$(nproc) package/mtk/drivers/mt_wifi/compile V=s KCFLAGS="-fmax-errors=0" > /tmp/w.log 2>&1 || true
+
+        echo "日志 $(wc -l < /tmp/w.log) 行"
+
+        echo "===== 全部 error 行（去重）====="
+
+        grep -aE "error:|错误" /tmp/w.log | sed ''s|/home/runner/work/[^ ]*/build_dir/target-[^/]*/linux-mediatek_filogic/||'' | sed ''s/^[[:space:]]*//'' | sort -u | head -120
+
+        echo
+
+        echo "===== 出错文件清单 ====="
+
+        grep -aoE "[A-Za-z0-9_./-]+\.(c|h):[0-9]+:[0-9]+: error:" /tmp/w.log | sed ''s/: error:$//'' | cut -d: -f1 | sort -u | head -60
+
+        echo
+
+        echo "===== 未定义符号汇总（去重）====="
+
+        grep -aoE "''[A-Za-z0-9_]+'' undeclared" /tmp/w.log | sort -u | head -60
+
+        echo
+
+        echo "===== implicit declaration 汇总 ====="
+
+        grep -aoE "implicit declaration of function ''[A-Za-z0-9_]+''" /tmp/w.log | sort -u | head -60
+
+        echo
+
+        echo "===== 日志尾部 120 行 ====="
+
+        tail -n 120 /tmp/w.log | cut -c1-260
+
+        '
+    - name: '[D] 上传完整日志'
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: mtwifi-errors
+        path: /tmp/w.log
+        if-no-files-found: warn
