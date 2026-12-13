@@ -155,7 +155,7 @@ jobs:
             'CONFIG_TARGET_mediatek=y' \
             'CONFIG_TARGET_mediatek_filogic=y' \
             'CONFIG_TARGET_MULTI_PROFILE=n' \
-            'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_xiaomi_redmi-router-ax6000-aurora=y' \
+            'CONFIG_TARGET_mediatek_filogic_DEVICE_xiaomi_redmi-router-ax6000-aurora=y' \
             > .config
           make defconfig
 
@@ -294,6 +294,17 @@ jobs:
           done
           echo "== 参考信息（不参与判定）=="
           grep -E "DEVICE_xiaomi|MTK_WIFI_SKU_TYPE|first_card|MTK_CHIP_MT7986|MTK_DBDC|MTK_MT_WIFI_DRIVER" .config || echo "(无匹配项)"
+          # 硬门：本机设备必须被 .config 选中
+          # 第 22 轮踩过：写成 CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_xxx（多了 TARGET_），
+          # 符号名不对，kconfig 静默忽略，结果只编出 openwrt_one 的镜像，白等 70 分钟。
+          DEV_SYM=CONFIG_TARGET_mediatek_filogic_DEVICE_xiaomi_redmi-router-ax6000-aurora
+          if ! grep -qE "^${DEV_SYM}=y" .config; then
+            echo "::error::设备未被选中：缺少 ${DEV_SYM}=y"
+            grep -E "DEVICE_xiaomi_redmi-router-ax6000" .config || echo "(该符号在 .config 中完全没有，说明符号名或设备名不对)"
+            exit 1
+          fi
+          echo "OK   设备已选中 ${DEV_SYM}=y"
+
           # 硬门：l1util 必须关闭（否则与 mtwifi-cfg 抢 /sbin/l1util）
           if grep -qE "^CONFIG_PACKAGE_l1util=y" .config; then
             echo "::error::l1util 仍被选中，会与 mtwifi-cfg 抢 /sbin/l1util"
