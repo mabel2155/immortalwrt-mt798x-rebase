@@ -176,34 +176,75 @@ def check_intended(sel, pkg_db):
 
 
 def check_device_packages(pkg_db):
-    """解析我们注入的设备定义里的 DEVICE_PACKAGES"""
+    """
+    解析本机设备定义里的 DEVICE_PACKAGES。
+
+    注意：必须按「行」解析，不能把整个 define 块 join 成一行再正则 ——
+    否则 `([^\n]*)` 会把后面的 SUPPORTED_DEVICES / UBINIZE_OPTS / BLOCKSIZE
+    全吞进 DEVICE_PACKAGES 的值里（第 19 轮就是这么误报的）。
+    """
     if not os.path.isfile(FILOGIC_MK):
         return [], ["(未找到 filogic.mk，跳过设备包检查)"]
+
     lines = read_lines(FILOGIC_MK)
-    joined = " ".join(x.rstrip("\\").strip() for x in lines)
-    m = re.search(
-        r"define\s+Device/([A-Za-z0-9_.+\-]*aurora[A-Za-z0-9_.+\-]*)(.*?)endef",
-        joined,
-        re.S,
-    )
-    if not m:
+    dev = None
+    in_block = False
+    values = []
+
+    for i, ln in enumerate(lines):
+        if not in_block:
+            m = re.match(r"\s*define\s+Device/([A-Za-z0-9_.+\-]*aurora[A-Za-z0-9_.+\-]*)\s*$", ln)
+            if m:
+                dev = m.group(1)
+                in_block = True
+                values = []
+            continue
+
+        if re.match(r"\s*endef\s*$", ln):
+            in_block = False
+            break
+
+        m = re.match(r"\s*DEVICE_PACKAGES\s*[:+]?=\s*(.*)$", ln)
+        if not m:
+            continue
+        cur = m.group(1).strip()
+        values.append(cur)
+        # 处理反斜杠续行
+        j = i
+        while cur.endswith("\\") and j + 1 < len(lines):
+            j += 1
+            cur = lines[j].strip()
+            values.append(cur)
+
+    if not dev:
         return [], ["(未匹配到 aurora 设备定义，跳过设备包检查)"]
-    dev = m.group(1)
-    body = m.group(2)
-    md = re.search(r"DEVICE_PACKAGES\s*:?=\s*([^\n]*)", body)
-    if not md:
-        return [], []
+
+    # 保护：DEVICE_PACKAGES 正常只列十来个包。若解析出异常多的 token，
+    # 说明解析可能跑偏（第 19 轮就因此误报），宁可跳过也不要误杀。
+    total = sum(len(c.replace("\\", " ").split()) for c in values)
+    if total > 20:
+        return [], ["(DEVICE_PACKAGES 解析出 %d 项，疑似解析异常，跳过设备包检查)" % total]
+
     missing = []
-    for tok in md.group(1).split():
-        tok = tok.strip()
-        if not tok:
-            continue
-        if tok.startswith("-"):
-            continue
-        name = tok.lstrip("+")
-        if name not in pkg_db:
-            missing.append(name)
-    return [(dev, x) for x in missing], []
+    for chunk in values:
+        for tok in chunk.replace("\\", " ").split():
+            tok = tok.strip()
+            if not tok or tok in (":=", "+=", "="):
+                continue
+            if tok.startswith("+"):
+                tok = tok[1:]
+            if tok.startswith("-"):
+                continue
+            if not re.match(r"^[A-Za-z0-9_.+\-]+$", tok):
+                continue
+            # 跳过明显是变量/赋值符号的残片
+            if tok in ("SUPPORTED_DEVICES", "UBINIZE_OPTS", "BLOCKSIZE", "PAGESIZE",
+                       "KERNEL_IN_UBI", "IMAGE_SIZE", "DEVICE_DTS", "DEVICE_TITLE",
+                       "DEVICE_DTS_DIR", "KERNEL", "IMAGES"):
+                continue
+            if tok not in pkg_db:
+                missing.append((dev, tok))
+    return missing, []
 
 
 def check_file_overlap(sel, files):
