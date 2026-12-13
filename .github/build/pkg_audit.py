@@ -35,6 +35,7 @@ RE_PKG_DEFINE = re.compile(r"^define\s+Package/([A-Za-z0-9_.+\-]+)(?:/([A-Za-z0-
 RE_ENDEF = re.compile(r"^endef\s*$")
 RE_NEG = re.compile(r"@!PACKAGE_([A-Za-z0-9_.+\-]+)")
 RE_FILE_TARGET = re.compile(r"\$\(1\)(/[A-Za-z0-9_.+\-/]*[A-Za-z0-9_.+\-])")
+RE_DIR_INSTALL = re.compile(r"\$\(INSTALL_(?:BIN|DATA|CONFFILES|DIR)\)\s+(\S+)\s+\$\(1\)(/[A-Za-z0-9_.+\-/]*/)\s*$")
 
 
 def die(msg):
@@ -130,6 +131,14 @@ def parse_makefiles():
                     buf = []
                     continue
                 buf.append(ln)
+                if sub is not None:
+                    md2 = RE_DIR_INSTALL.search(ln.strip())
+                    if md2:
+                        src = md2.group(1).rstrip("/")
+                        base = src.split("/")[-1]
+                        d = md2.group(2).lstrip("/")
+                        if base and base not in (".", "*"):
+                            files[cur].add(d + base)
     return neg, conflicts, files
 
 
@@ -252,13 +261,24 @@ def main():
 
     # ---------- 警告：静态文件冲突 ----------
     clashes = check_file_overlap(sel, files)
-    if clashes:
-        print("::warning::疑似文件安装冲突 %d 处（仅提示，不阻断）" % len(clashes))
-        print("\n[警告] 疑似文件安装冲突 %d 处（仅提示，不阻断）：" % len(clashes))
-        for f, a, b in sorted(clashes)[:20]:
+    critical = [c for c in clashes if c[0].split("/")[0] in ("sbin", "bin", "etc")]
+    others = [c for c in clashes if c not in critical]
+
+    if others:
+        print("::warning::疑似文件安装冲突 %d 处（非关键目录，仅提示）" % len(others))
+        for f, a, b in sorted(others)[:10]:
             print("   /%s   %s  ×  %s" % (f, a, b))
-    else:
+
+    if critical:
+        print("\n[硬门4] 关键目录文件安装冲突 %d 处（package/install 必定失败）：" % len(critical))
+        for f, a, b in sorted(critical):
+            print("   /%s   %s  ×  %s" % (f, a, b))
+        die("关键目录存在文件安装冲突")
+
+    if not clashes:
         print("OK   [警告] 未发现静态文件安装冲突")
+    else:
+        print("OK   [硬门4] 无关键目录文件冲突")
 
     print("\n全部硬门通过")
 
