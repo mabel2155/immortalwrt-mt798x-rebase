@@ -188,10 +188,10 @@ jobs:
             kmod-conninfra \
             kmod-mediatek_hnat \
             wifi-dats \
+            l1util \
             hnat-detect \
             libl1parser \
             ucode-mod-l1parser \
-            mtwifi-cfg \
             mtwifi-cfg-ucode \
             luci-app-mtwifi-cfg \
             luci-app-turboacc-mtk \
@@ -229,15 +229,6 @@ jobs:
           do
             sed -i -E "s/^CONFIG_MTK_${sym}=y/# CONFIG_MTK_${sym} is not set/" .config
           done
-          echo "== 关闭 l1util（与 mtwifi-cfg 自带副本抢 /sbin/l1util）=="
-          # 第 16 轮真实错误：
-          #   ERROR: mtwifi-cfg-1-r1: trying to overwrite sbin/l1util owned by l1util-...
-          # mtwifi-cfg 自带 ./files/l1util/l1util → /sbin/l1util 并建 /sbin/l1dat 软链；
-          # l1util 包（源自 l1parser）也装同一路径 ⇒ 打包必冲。关闭 l1util 包后，
-          # /sbin/l1util 仍由 mtwifi-cfg 提供，功能不丢。
-          sed -i -E 's/^CONFIG_PACKAGE_l1util=y/# CONFIG_PACKAGE_l1util is not set/' .config
-          grep -E "^CONFIG_PACKAGE_l1util" .config || echo "(l1util 未出现，等价于关闭)"
-
           echo "== 关闭后（应全部为 is not set）=="
           grep -E "MTK_(PRE_CAL_TRX_SET[12]|RLM_CAL_CACHE|BAND_STEERING|MAC_REPEATER|MULTI_PROFILE|PCIE_ASPM_DYM_CTRL|SNIFFER_RADIOTAP)_SUPPORT" .config || echo "(未出现)"
 
@@ -305,12 +296,19 @@ jobs:
           fi
           echo "OK   设备已选中 ${DEV_SYM}=y"
 
-          # 硬门：l1util 必须关闭（否则与 mtwifi-cfg 抢 /sbin/l1util）
-          if grep -qE "^CONFIG_PACKAGE_l1util=y" .config; then
-            echo "::error::l1util 仍被选中，会与 mtwifi-cfg 抢 /sbin/l1util"
+          # 硬门：改用 ucode 版配置栈
+          # mtwifi-cfg-ucode 的 Default 段声明 CONFLICTS:=mtwifi-cfg（新 ucode 实现 vs 旧 Lua 实现）。
+          # 两个都选会让 kconfig 丢弃 mtwifi-cfg-ucode，连带 luci-app-mtwifi-cfg 一起消失
+          # （第 23 轮实测：manifest 里没有 luci-app-mtwifi-cfg）。
+          # 正确组合 = mtwifi-cfg-ucode + l1util 独立包；/sbin/l1util 由此不再有冲突。
+          if grep -qE "^CONFIG_PACKAGE_mtwifi-cfg=y" .config; then
+            echo "::error::mtwifi-cfg 被选中：它与 mtwifi-cfg-ucode 是 CONFLICTS 关系，只能留 ucode 版"
             exit 1
           fi
-          echo "OK   l1util 已关闭（/sbin/l1util 由 mtwifi-cfg 提供）"
+          for must in CONFIG_PACKAGE_mtwifi-cfg-ucode CONFIG_PACKAGE_luci-app-mtwifi-cfg CONFIG_PACKAGE_l1util; do
+            grep -qE "^${must}=y" .config || { echo "::error::缺少 ${must}=y（ucode 配置栈不完整）"; exit 1; }
+          done
+          echo "OK   ucode 配置栈完整：mtwifi-cfg-ucode + luci-app-mtwifi-cfg + l1util"
 
           # 硬门：wifi-profile 与 mtwifi-cfg 互斥（mtwifi-cfg 声明 @!PACKAGE_wifi-profile）
           # 两者同选会导致 package/install 阶段文件冲突：
