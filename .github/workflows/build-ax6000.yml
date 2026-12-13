@@ -66,16 +66,19 @@ jobs:
           gcc --version | head -1
           python3 --version
 
-      - name: '[3.5] 缓存工具链（省 30~40 分钟）'
-        uses: actions/cache@v4
+      # 关键：拆成「恢复」+「保存」两步。
+      # actions/cache@v4 只在 job 成功时才保存缓存；前面 13 轮全失败 => 缓存永远为空
+      # => 每轮从零重编，70 分钟才看到同一个错误。改 save + if: always() 后，失败也存。
+      - name: '[3.5a] 恢复编译缓存'
+        uses: actions/cache/restore@v4
         with:
           path: |
             staging_dir
-            build_dir/host
-            build_dir/hostpkg
-          key: owrt-toolchain-${{ runner.os }}-${{ github.sha }}
+            build_dir
+            tmp
+          key: owrt-full-${{ runner.os }}-${{ github.run_id }}
           restore-keys: |
-            owrt-toolchain-${{ runner.os }}-
+            owrt-full-${{ runner.os }}-
 
       - name: '[4] 写入实机对齐 DTS'
         run: |
@@ -376,3 +379,14 @@ jobs:
           path: out/
           retention-days: 30
           if-no-files-found: error
+
+      - name: '[3.5b] 保存编译缓存（失败也存）'
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            staging_dir
+            build_dir
+            tmp
+          key: owrt-full-${{ runner.os }}-${{ github.run_id }}
