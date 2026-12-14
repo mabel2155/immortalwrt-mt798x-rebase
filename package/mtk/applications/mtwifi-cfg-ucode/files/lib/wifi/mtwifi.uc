@@ -20,6 +20,7 @@
 
 'use strict';
 
+import * as fs from 'fs';
 import * as uci from 'uci';
 import * as l1parser from 'l1parser';
 
@@ -60,6 +61,31 @@ function set_section_options(config, section, values) {
     }
 }
 
+// 通过 iwinfo 读取射频当前工作信道/能力清单，判定真实频段。
+// 背景：l1profile/dat 不携带频段信息（band=nil），旧兜底按 subidx 硬编码
+// （编号1=2.4G），但驱动枚举顺序随内核/驱动构建而异，导致频段标签
+// 可能与真实射频相反。改为读取运行态：射频已被驱动按 dat 默认值调起，
+// 当前信道与能力清单即真实频段的直接证据。任何读取失败返回 null，
+// 由调用方回退 subidx 猜测（最坏情况=修复前行为）。
+function detect_band(ifname) {
+    if (!ifname) return null;
+    let p = fs.popen('iwinfo ' + ifname + ' info 2>/dev/null', 'r');
+    if (!p) return null;
+    let out = p.read('all');
+    p.close();
+    if (!out) return null;
+    let m = match(out, /Channel: ([0-9]+)/);
+    if (m) {
+        let ch = int(m[1]);
+        if (ch >= 15) return '5g';
+        if (ch >= 1) return '2g';
+    }
+    // 射频尚未调谐时（信道 0）：能力清单兜底，VHT80+/HE80+ 仅 5G 射频具备
+    if (match(out, /VHT80|VHT160|HE80|HE160/)) return '5g';
+    if (match(out, /HT20|HT40/)) return '2g';
+    return null;
+}
+
 let need_commit = false;
 
 // iter by ordered devnames, preventing vif disorder in UCI cfgs
@@ -76,7 +102,7 @@ for (let devname in all_devnames) {
     let subidx = int(cur_dev.subidx);
     let band = cur_dev.band;
     if (!band || band == "nil") {
-        band = (subidx == 1) ? "2g" : "5g";
+        band = detect_band(cur_dev.main_ifname) ?? ((subidx == 1) ? "2g" : "5g");
     }
 
     let dbdc_main = (subidx == 1) ? 1 : 0;

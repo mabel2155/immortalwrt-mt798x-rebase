@@ -200,6 +200,7 @@ jobs:
           # 选包清单只写一次（包名），下面派生成 .config 行，并留给审计脚本核对存在性
           printf '%s\n' \
             kmod-mt_wifi \
+            https-dns-proxy \
             kmod-warp \
             kmod-conninfra \
             kmod-mediatek_hnat \
